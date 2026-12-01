@@ -39,12 +39,13 @@ function trimGlobal(requireUnderLimit = true) {
 }
 
 export class ResultPager {
-  constructor({ api, sourceId, pageSize = RESULT_PAGE_SIZE, includeUnhealthy = false, maxPages = MAX_CACHED_PAGES, onEvent } = {}) {
+  constructor({ api, sourceId, pageSize = RESULT_PAGE_SIZE, includeUnhealthy = false, reviewView, maxPages = MAX_CACHED_PAGES, onEvent } = {}) {
     if (!api || !sourceId) throw new Error("ResultPager requires api and sourceId");
     this.api = api;
     this.sourceId = sourceId;
     this.pageSize = Math.max(1, Math.min(200, Number(pageSize) || RESULT_PAGE_SIZE));
     this.includeUnhealthy = Boolean(includeUnhealthy);
+    this.reviewView = reviewView;
     this.maxPages = Math.max(1, Math.min(MAX_CACHED_PAGES, Number(maxPages) || MAX_CACHED_PAGES));
     this.onEvent = onEvent;
     this._pages = new Map();
@@ -59,6 +60,7 @@ export class ResultPager {
     this._errorOffset = null;
     this._token = 0;
     this._abort = null;
+    this._prefetch = null;
     this._destroyed = false;
     this._lastAccess = Date.now();
     this._revision = null;
@@ -112,13 +114,37 @@ export class ResultPager {
       includeUnhealthy: this.includeUnhealthy,
       limit: this.pageSize,
     };
+    if (this.reviewView) params.reviewView = this.reviewView;
     if (offset !== null && offset !== undefined) params.offset = Math.max(0, Math.floor(offset));
     else params.cursor = cursor || undefined;
     return params;
   }
 
-  async _fetch(startCursor, offset = null) {
-    return this.api.outputs(this.sourceId, this._requestParams(startCursor, offset));
+  _cancelPrefetch() {
+    this._prefetch?.controller.abort();
+    this._prefetch = null;
+  }
+
+  prefetchNext() {
+    const index = this._current + 1;
+    const cursor = this._pages.get(this._current)?.nextCursor;
+    if (!cursor || this._loading || this._destroyed) return Promise.resolve(null);
+    if (this._pages.has(index)) return Promise.resolve(this._pages.get(index));
+    if (this._prefetch?.index === index) return this._prefetch.promise;
+    this._cancelPrefetch();
+    const token = this._token;
+    const controller = new AbortController();
+    const request = { index, controller };
+    request.promise = this.api.outputs(this.sourceId, {
+      ...this._requestParams(cursor), signal: controller.signal,
+    }).then((payload) => {
+      if (!controller.signal.aborted) return this._storePage(index, cursor, payload, token);
+      return null;
+    }).catch(() => null).finally(() => {
+      if (this._prefetch === request) this._prefetch = null;
+    });
+    this._prefetch = request;
+    return request.promise;
   }
 
   _storePage(index, startCursor, payload, token) {
@@ -232,9 +258,12 @@ export class ResultPager {
     this._markAccess();
     if (this._loading) return this.items;
     const page = this._pages.get(this._current);
-    let target = this._current + 1;
-    let startCursor = page?.nextCursor ?? this._starts[target];
+    const target = this._current + 1;
+    const startCursor = page?.nextCursor ?? this._starts[target];
     if (!startCursor) return this.items;
+    if (this._prefetch?.index === target) await this._prefetch.promise;
+    if (this._destroyed || this._current !== target - 1) return null;
+    if (this._pages.has(target)) return this.goTo(target);
     if (!this._pages.has(target) && this._starts[target] === undefined) {
       this._starts[target] = startCursor;
     }
@@ -246,6 +275,7 @@ export class ResultPager {
     this._markAccess();
     if (this._loading || this._current <= 0) return this.items;
     const target = this._current - 1;
+    if (this._pages.has(target)) return this.goTo(target);
     const startCursor = this._starts[target] ?? null;
     if (startCursor === null && target === 0) {
       return this.goTo(0);
@@ -288,6 +318,7 @@ export class ResultPager {
   async restore({ offset = 0, outputId = null } = {}) {
     this._assertAlive();
     this._abort?.abort();
+    this._cancelPrefetch();
     this._token += 1;
     this._loading = false;
     const start = Math.max(0, Math.floor(Number(offset) || 0));
@@ -314,9 +345,16 @@ export class ResultPager {
     return { page, index, outputIndex };
   }
 
+  prime(payload) {
+    const index = Math.floor(Number(payload.offset || 0) / this.pageSize);
+    this._current = index;
+    return this._storePage(index, null, payload, this._token);
+  }
+
   async _load(index, startCursor, { mode, offset = null }) {
     this._assertAlive();
     this._abort?.abort();
+    this._cancelPrefetch();
     const controller = new AbortController();
     this._abort = controller;
     this._token += 1;
@@ -369,6 +407,7 @@ export class ResultPager {
    */
   async invalidate({ reload = true, revision = null } = {}) {
     if (this._destroyed) return [];
+    this._cancelPrefetch();
     this._pages.clear();
     this._revision = revision ?? this._revision;
     this._nextCursor = null;
@@ -382,6 +421,7 @@ export class ResultPager {
     if (next === this.includeUnhealthy) return;
     this.includeUnhealthy = next;
     this._abort?.abort();
+    this._cancelPrefetch();
     this._token += 1;
     this._loading = false;
     this._error = null;
@@ -437,6 +477,7 @@ export class ResultPager {
   destroy() {
     this._destroyed = true;
     this._abort?.abort();
+    this._cancelPrefetch();
     this._abort = null;
     this._pages.clear();
     this._listeners.clear();

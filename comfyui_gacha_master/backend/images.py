@@ -228,9 +228,30 @@ def validate_image_file(path: str, *, max_pixels: int, max_bytes: Optional[int] 
     return validate_image_bytes(data, max_pixels=max_pixels)
 
 
+def resized_jpeg(source_path: str, *, edge: int, optimize: bool = False) -> bytes:
+    """Encode a bounded display image without writing to the original file."""
+    Image, ImageOps = _require_pillow()
+    try:
+        with Image.open(source_path) as image:
+            image.draft("RGB", (edge, edge))
+            image = ImageOps.exif_transpose(image)
+            if image.mode not in {"RGB", "L"}:
+                image = image.convert("RGB")
+            image.thumbnail((edge, edge), Image.Resampling.LANCZOS, reducing_gap=2.0)
+            buffer = io.BytesIO()
+            image.save(buffer, format="JPEG", quality=85, optimize=optimize)
+            return buffer.getvalue()
+    except Exception as exc:
+        raise GachaError(
+            "OUTPUT_CORRUPT",
+            "无法生成预览，图片文件可能已损坏。",
+            details={"path": source_path, "error": f"{type(exc).__name__}: {exc}"},
+        ) from exc
+
+
 def make_thumbnail(source_path: str, destination_path: str, *, edge: int = 320) -> dict[str, Any]:
     """Create a JPEG thumbnail, never overwriting an existing cache file."""
-    Image, ImageOps = _require_pillow()
+    Image, _ = _require_pillow()
     if os.path.exists(destination_path):
         try:
             with Image.open(destination_path) as existing:
@@ -238,21 +259,7 @@ def make_thumbnail(source_path: str, destination_path: str, *, edge: int = 320) 
             return {"path": destination_path, "cached": True}
         except Exception:
             raise GachaError("OUTPUT_CONFLICT", "缩略图缓存文件损坏，拒绝覆盖。", details={"path": destination_path})
-    try:
-        with Image.open(source_path) as image:
-            image.load()
-            image = ImageOps.exif_transpose(image)
-            image = image.convert("RGB")
-            image.thumbnail((edge, edge), Image.Resampling.LANCZOS)
-            buffer = io.BytesIO()
-            image.save(buffer, format="JPEG", quality=85, optimize=True)
-            data = buffer.getvalue()
-    except Exception as exc:
-        raise GachaError(
-            "OUTPUT_CORRUPT",
-            "无法生成缩略图，原图可能已损坏。",
-            details={"path": source_path, "error": f"{type(exc).__name__}: {exc}"},
-        )
+    data = resized_jpeg(source_path, edge=edge, optimize=True)
     ensure_dir(os.path.dirname(os.path.abspath(destination_path)))
     temp_path = write_temp_file(os.path.dirname(destination_path), "thumbnail", data)
     try:

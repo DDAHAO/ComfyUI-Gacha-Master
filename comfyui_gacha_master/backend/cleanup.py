@@ -359,42 +359,58 @@ class StorageCleanupManager:
             }
         return None
 
-    def pending_review_sources(self, job: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Return (unconfirmed groups with results, confirmed group reviews)."""
-        available = self.repo._REVIEW_AVAILABLE
-        rows = self.db.query_all(
-            f"""
-            SELECT s.id AS source_id, s.source_order, s.original_name, s.status,
-                   s.result_revision, s.selection_version,
-                   r.decision AS review_decision, r.confirmed_at AS review_confirmed_at,
-                   r.result_revision AS review_result_revision,
-                   r.selection_version AS review_selection_version,
-                   r.plan_version AS review_plan_version,
-                   (SELECT COUNT(*) FROM draws d
-                      JOIN attempts a ON a.id=d.accepted_attempt_id
-                      JOIN outputs o ON o.attempt_id=a.id
-                     WHERE d.source_id=s.id AND {available}) AS available_count
-              FROM sources s
-              LEFT JOIN source_reviews r
-                ON r.source_id=s.id
-               AND r.result_revision=s.result_revision
-               AND r.selection_version=s.selection_version
-               AND r.plan_version=?
-             WHERE s.job_id=? AND s.status!='REMOVED_BY_USER'
-             ORDER BY s.source_order
-            """,
-            (int(job["plan_version"]), job["id"]),
-        )
-        pending = []
-        confirmed = []
-        for row in rows:
-            if int(row["available_count"] or 0) <= 0:
+    @staticmethod
+    def _group_exclusion(row, scope):
+        if row["deferred"]:
+            return "deferred"
+        decision = row["review_decision"]
+        if scope == "skipped":
+            return None if decision == "SKIPPED" else "outside_scope"
+        if decision == "SKIPPED":
+            return "skipped_protected"
+        if decision != "SELECTED":
+            return "unconfirmed"
+        return "new_pending" if row["new_count"] else None
+
+    def _review_groups(self, job_id, scope):
+        sql = self.repo._review_group_query("s.job_id=? AND s.status!='REMOVED_BY_USER'")
+        rows = self.db.query_all(sql + "SELECT * FROM review_groups ORDER BY source_order", (job_id,))
+        pending, eligible = [], {}
+        for raw in rows:
+            row = dict(raw)
+            if not row["available_count"]:
                 continue
-            if row["review_decision"] is None:
-                pending.append(dict(row))
-            else:
-                confirmed.append(dict(row))
-        return pending, confirmed
+            exclusion = self._group_exclusion(row, scope)
+            if exclusion == "unconfirmed":
+                pending.append(row)
+            eligible[row["id"]] = (row, exclusion)
+        return pending, eligible
+
+    def _candidate_rows(self, job_id):
+        return self.db.query_all(
+            f"""
+            SELECT o.id AS output_id, o.rel_path, o.sha256, o.size, o.health, o.out_no,
+                   s.id AS source_id, s.source_order, s.status AS source_status,
+                   d.id AS draw_id, d.draw_no, d.status AS draw_status, d.accepted_attempt_id,
+                   a.id AS attempt_id, a.attempt_no, a.status AS attempt_status,
+                   COALESCE(sel.selected,0) AS selected, {RETENTION_STATE_SQL} AS retention_state
+              FROM outputs o JOIN attempts a ON a.id=o.attempt_id JOIN draws d ON d.id=a.draw_id
+              JOIN sources s ON s.id=d.source_id
+              LEFT JOIN selections sel ON sel.output_id=o.id LEFT JOIN output_retention ret ON ret.output_id=o.id
+             WHERE d.job_id=? AND s.status!='REMOVED_BY_USER'
+             ORDER BY s.source_order, d.draw_no, o.out_no
+            """,
+            (job_id,),
+        )
+
+    @staticmethod
+    def _healthy(row):
+        return (
+            row["health"] == OutputHealth.VERIFIED
+            and row["draw_status"] == DrawStatus.SUCCEEDED
+            and row["accepted_attempt_id"] == row["attempt_id"]
+            and row["attempt_status"] == AttemptStatus.SUCCEEDED
+        )
 
     # ------------------------------------------------------ export protect
     def export_protected_ids(self, job_id: str) -> set[str]:
@@ -583,6 +599,7 @@ class StorageCleanupManager:
         confirmed: Sequence[Mapping[str, Any]],
         export_protected: set[str],
         storage_revision: int,
+        scope: str,
     ) -> dict[str, Any]:
         normalized_items = []
         for row in items:
@@ -602,12 +619,14 @@ class StorageCleanupManager:
             "job_id": job["id"],
             "job_display_id": job["display_id"],
             "kind": CleanupKind.UNSELECTED_RESULTS,
+            "review_scope": scope,
             "plan_version": int(job["plan_version"]),
             "storage_revision": int(storage_revision),
             "items": normalized_items,
             "reviews": [
                 {
-                    "source_id": row["source_id"],
+                    "source_id": row["id"],
+                    "review_version": row["review_version"],
                     "result_revision": int(row["result_revision"]),
                     "selection_version": int(row["selection_version"]),
                     "plan_version": int(job["plan_version"]),
@@ -620,83 +639,40 @@ class StorageCleanupManager:
             },
         }
 
-    def preview(self, job_id: str) -> dict[str, Any]:
-        job = self._job(job_id)
+    def preview(self, job_id: str, *, scope: str = "selected") -> dict[str, Any]:
+        if scope not in {"selected", "skipped"}:
+            raise GachaError("BAD_REQUEST", "清理范围无效。")
         with self._lock:
+            job = self._job(job_id)
             self._assert_no_unresolved_run(job_id)
             blocked = self.eligibility(job)
             if blocked is not None:
                 raise GachaError(
-                    "CLEANUP_NOT_ELIGIBLE",
-                    blocked["message"],
+                    "CLEANUP_NOT_ELIGIBLE", blocked["message"],
                     details={**blocked, "job_id": job_id, "next_action": "job_detail"},
                 )
-            pending, confirmed = self.pending_review_sources(job)
-            if pending:
-                raise GachaError(
-                    "CLEANUP_NOT_ELIGIBLE",
-                    "仍有原图组没有按当前结果/选择/计划版本确认，不能清理。请先继续筛选。",
-                    details={
-                        "job_id": job_id,
-                        "pending_sources": [
-                            {
-                                "source_id": row["source_id"],
-                                "source_order": row["source_order"],
-                                "original_name": row["original_name"],
-                                "available_count": row["available_count"],
-                            }
-                            for row in pending[:50]
-                        ],
-                        "pending_count": len(pending),
-                        "next_action": "continue_review",
-                    },
-                )
-            all_skipped = bool(confirmed) and all(
-                row["review_decision"] == "SKIPPED" for row in confirmed
-            )
-            export_protected = self.export_protected_ids(job_id)
-            return self._build_preview(
-                job,
-                confirmed,
-                export_protected,
-                all_skipped=all_skipped,
-            )
+            with self.db.read():
+                pending, groups = self._review_groups(job_id, scope)
+                if pending:
+                    raise GachaError(
+                        "CLEANUP_NOT_ELIGIBLE",
+                        "仍有原图组未确认或跳过。请先处理这些原图组。",
+                        details={
+                            "job_id": job_id,
+                            "pending_sources": [
+                                {"source_id": row["id"], "source_order": row["source_order"],
+                                 "original_name": row["original_name"], "available_count": row["available_count"]}
+                                for row in pending[:50]
+                            ],
+                            "pending_count": len(pending), "next_action": "continue_review",
+                        },
+                    )
+                export_protected = self.export_protected_ids(job_id)
+                rows = self._candidate_rows(job_id)
+                storage_revision = self.repo.get_storage_revision(job_id)
+            return self._build_preview(job, rows, groups, export_protected, storage_revision, scope)
 
-    def _build_preview(
-        self,
-        job: Mapping[str, Any],
-        confirmed: Sequence[Mapping[str, Any]],
-        export_protected: set[str],
-        *,
-        all_skipped: bool,
-    ) -> dict[str, Any]:
-        available = self.repo._REVIEW_AVAILABLE
-        rows = self.db.query_all(
-            f"""
-            SELECT o.id AS output_id, o.rel_path, o.sha256, o.size, o.health, o.out_no,
-                   s.id AS source_id, s.source_order, s.status AS source_status,
-                   d.id AS draw_id, d.draw_no, d.status AS draw_status,
-                   a.id AS attempt_id, a.attempt_no, a.status AS attempt_status,
-                   d.accepted_attempt_id,
-                   COALESCE(sel.selected,0) AS selected,
-                   {RETENTION_STATE_SQL} AS retention_state,
-                   r.decision AS review_decision
-              FROM outputs o
-              JOIN attempts a ON a.id=o.attempt_id
-              JOIN draws d ON d.id=a.draw_id
-              JOIN sources s ON s.id=d.source_id
-              LEFT JOIN selections sel ON sel.output_id=o.id
-              LEFT JOIN output_retention ret ON ret.output_id=o.id
-              LEFT JOIN source_reviews r
-                ON r.source_id=s.id
-               AND r.result_revision=s.result_revision
-               AND r.selection_version=s.selection_version
-               AND r.plan_version=?
-             WHERE d.job_id=? AND s.status!='REMOVED_BY_USER'
-             ORDER BY s.source_order, d.draw_no, o.out_no
-            """,
-            (int(job["plan_version"]), job["id"]),
-        )
+    def _build_preview(self, job, rows, groups, export_protected, storage_revision, scope):
         excluded = {
             "abnormal": 0,
             "unaccepted": 0,
@@ -704,6 +680,10 @@ class StorageCleanupManager:
             "purged": 0,
             "cleaning": 0,
             "unconfirmed": 0,
+            "skipped_protected": 0,
+            "deferred": 0,
+            "new_pending": 0,
+            "outside_scope": 0,
             "file_missing": 0,
             "file_changed": 0,
             "not_regular": 0,
@@ -723,23 +703,18 @@ class StorageCleanupManager:
             if retention == RetentionState.CLEANING:
                 excluded["cleaning"] += 1
                 continue
-            healthy = (
-                row["health"] == OutputHealth.VERIFIED
-                and row["draw_status"] == DrawStatus.SUCCEEDED
-                and row["accepted_attempt_id"] == row["attempt_id"]
-                and row["attempt_status"] == AttemptStatus.SUCCEEDED
-            )
-            if not healthy:
+            if not self._healthy(row):
                 excluded["abnormal"] += 1
-                continue
-            if row["review_decision"] is None:
-                excluded["unconfirmed"] += 1
                 continue
             if int(row["selected"] or 0) == 1:
                 protected_selected += 1
                 continue
             if row["output_id"] in export_protected:
                 protected_export += 1
+                continue
+            _, exclusion = groups[row["source_id"]]
+            if exclusion:
+                excluded[exclusion] += 1
                 continue
             path = self._candidate_path(job, row["rel_path"])
             try:
@@ -795,8 +770,9 @@ class StorageCleanupManager:
         self._thumbnail_plan(candidates)
         estimated_bytes = sum(int(row["size"]) for row in candidates)
         estimated_thumbnail_bytes = sum(int(row.get("thumbnail_size") or 0) for row in candidates)
-        storage_revision = self.repo.get_storage_revision(job["id"])
-        plan = self._plan_payload(job, candidates, confirmed, export_protected, storage_revision)
+        confirmed = [row for row, exclusion in groups.values() if not exclusion]
+        all_skipped = bool(confirmed) and scope == "skipped"
+        plan = self._plan_payload(job, candidates, confirmed, export_protected, storage_revision, scope)
         plan_hash = sha256_text(canonical_json(plan))
         plan_token = secrets.token_urlsafe(32)
         cleanup_id = str(uuid.uuid4())
@@ -827,8 +803,8 @@ class StorageCleanupManager:
                     id, job_id, kind, status, storage_instance_id, plan_version, storage_revision,
                     plan_token_hash, plan_hash, protection_json, candidate_count, estimated_bytes,
                     estimated_thumbnail_bytes, protected_selected_count, protected_export_count,
-                    all_skipped, expires_at, created_at, updated_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    all_skipped, expires_at, created_at, updated_at, review_scope)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     cleanup_id,
@@ -850,6 +826,7 @@ class StorageCleanupManager:
                     expires_at,
                     now,
                     now,
+                    scope,
                 ),
             )
             for row in candidates:
@@ -892,6 +869,7 @@ class StorageCleanupManager:
             "job_id": run["job_id"],
             "kind": run["kind"],
             "status": run["status"],
+            "review_scope": run["review_scope"],
             "plan_version": int(run["plan_version"]),
             "storage_revision": int(run["storage_revision"]),
             "candidate_count": int(run["candidate_count"]),
@@ -1061,6 +1039,7 @@ class StorageCleanupManager:
             "storage_revision": int(run["storage_revision"]),
             "plan_token_hash": run["plan_token_hash"],
             "plan_hash": run["plan_hash"],
+            "review_scope": run["review_scope"],
             "candidate_count": int(run["candidate_count"]),
             "estimated_bytes": int(run["estimated_bytes"]),
             "created_at": run["created_at"],
@@ -1069,6 +1048,7 @@ class StorageCleanupManager:
                 "confirm_permanent_delete": True,
                 "actor": "user",
                 "summary": f"永久清理 {int(run['candidate_count'])} 张未入选结果",
+                "review_scope": run["review_scope"],
             },
         }
 
@@ -1083,6 +1063,7 @@ class StorageCleanupManager:
         plan_token: str,
         expected_candidate_count: int,
         confirm_permanent_delete: bool,
+        confirm_skipped_scope: bool = False,
     ) -> dict[str, Any]:
         if confirm_permanent_delete is not True:
             raise GachaError(
@@ -1093,6 +1074,9 @@ class StorageCleanupManager:
             run = self.repo.get_cleanup(cleanup_id)
             if run is None:
                 raise not_found("清理预览不存在。", cleanup_id=cleanup_id)
+            scope = run["review_scope"]
+            if scope == "skipped" and confirm_skipped_scope is not True:
+                raise GachaError("BAD_REQUEST", "请单独确认永久清理已跳过组。")
             if not isinstance(plan_token, str) or not plan_token:
                 raise GachaError("BAD_REQUEST", "缺少 plan_token。")
             if int(expected_candidate_count) != int(run["candidate_count"]):
@@ -1141,88 +1125,16 @@ class StorageCleanupManager:
                     "预览已过期，请重新预览清理范围。",
                     details={"cleanup_id": cleanup_id, "expires_at": run["expires_at"]},
                 )
-            job = self._job(run["job_id"])
-            self._assert_no_unresolved_run(job["id"])
-            blocked = self.eligibility(job)
-            if blocked is not None:
-                raise GachaError(
-                    "CLEANUP_NOT_ELIGIBLE",
-                    blocked["message"],
-                    details={**blocked, "job_id": job["id"]},
-                )
-            pending, confirmed = self.pending_review_sources(job)
-            if pending:
-                raise GachaError(
-                    "CLEANUP_PREVIEW_STALE",
-                    "原图组确认状态已变化，请重新预览。",
-                    details={"cleanup_id": cleanup_id, "pending_count": len(pending)},
-                )
-            export_protected = self.export_protected_ids(job["id"])
-            if int(run["storage_revision"]) != self.repo.get_storage_revision(job["id"]):
-                raise GachaError(
-                    "CLEANUP_PREVIEW_STALE",
-                    "留存版本已变化，请重新预览。",
-                    details={"cleanup_id": cleanup_id},
-                )
-            if int(run["plan_version"]) != int(job["plan_version"]):
-                raise GachaError(
-                    "CLEANUP_PREVIEW_STALE",
-                    "任务计划版本已变化，请重新预览。",
-                    details={"cleanup_id": cleanup_id},
-                )
-            # Recompute the immutable plan from current facts before deleting
-            # anything.  A group confirmation or export reference change must
-            # block the old confirmation.
-            plan_items = self.repo.cleanup_item_page(cleanup_id, limit=200)
-            while plan_items:
-                last = plan_items[-1]
-                after = (
-                    int(last["source_order"]),
-                    int(last["draw_no"]),
-                    int(last["out_no"]),
-                    last["output_id"],
-                )
-                more = self.repo.cleanup_item_page(cleanup_id, limit=200, after=after)
-                if not more:
-                    break
-                plan_items.extend(more)
-            current_count = self._current_candidate_count(job, export_protected)
-            excluded_at_preview = json.loads(run.get("protection_json") or "{}").get("excluded") or {}
-            # Preview only freezes files that existed and matched their stored
-            # hash.  Missing/changed/not-regular rows were counted as excluded;
-            # adding them back keeps the DB-level count comparable without
-            # turning a pre-existing missing file into an endless stale loop.
-            expected_db_count = int(run["candidate_count"]) + sum(
-                int(excluded_at_preview.get(key) or 0)
-                for key in ("file_missing", "file_changed", "not_regular")
-            )
-            if current_count != expected_db_count:
-                raise GachaError(
-                    "CLEANUP_PREVIEW_STALE",
-                    "候选范围已变化，请重新预览。",
-                    details={
-                        "cleanup_id": cleanup_id,
-                        "preview_count": int(run["candidate_count"]),
-                        "current_count": current_count,
-                        "expected_count": expected_db_count,
-                    },
-                )
-            recomputed = self._plan_payload(
-                job,
-                plan_items,
-                confirmed,
-                export_protected,
-                int(run["storage_revision"]),
-            )
-            if sha256_text(canonical_json(recomputed)) != run["plan_hash"]:
-                raise GachaError(
-                    "CLEANUP_PREVIEW_STALE",
-                    "入选、组确认或导出引用已变化，请重新预览。",
-                    details={"cleanup_id": cleanup_id},
-                )
             holder = f"result-cleanup:{cleanup_id}"
             now = utc_now()
+            # Recheck scope and acquire maintenance in the same SQLite transaction.
             with self.db.tx() as conn:
+                job = self._job(run["job_id"])
+                self._assert_no_unresolved_run(job["id"])
+                blocked = self.eligibility(job)
+                if blocked is not None:
+                    raise GachaError("CLEANUP_NOT_ELIGIBLE", blocked["message"], details={**blocked, "job_id": job["id"]})
+                plan_items = self._check_plan(run, job, scope)
                 acquired = self.repo.acquire_maintenance(
                     conn,
                     holder=holder,
@@ -1248,6 +1160,8 @@ class StorageCleanupManager:
                             {
                                 "confirm_permanent_delete": True,
                                 "actor": "user",
+                                "review_scope": scope,
+                                "confirm_skipped_scope": scope == "skipped",
                                 "candidate_count": int(run["candidate_count"]),
                                 "plan_token_hash": run["plan_token_hash"],
                             }
@@ -1293,40 +1207,42 @@ class StorageCleanupManager:
             worker.start()
             return self.get(cleanup_id)
 
-    def _current_candidate_count(self, job: Mapping[str, Any], export_protected: set[str]) -> int:
-        available = self.repo._REVIEW_AVAILABLE
-        rows = self.db.query_all(
-            f"""
-            SELECT o.id AS output_id, o.health, d.status AS draw_status,
-                   d.accepted_attempt_id, a.status AS attempt_status,
-                   COALESCE(sel.selected,0) AS selected,
-                   s.status AS source_status,
-                   r.decision AS review_decision
-              FROM outputs o
-              JOIN attempts a ON a.id=o.attempt_id
-              JOIN draws d ON d.id=a.draw_id
-              JOIN sources s ON s.id=d.source_id
-              LEFT JOIN selections sel ON sel.output_id=o.id
-              LEFT JOIN source_reviews r
-                ON r.source_id=s.id
-               AND r.result_revision=s.result_revision
-               AND r.selection_version=s.selection_version
-               AND r.plan_version=?
-             WHERE d.job_id=? AND s.status!='REMOVED_BY_USER'
-               AND {available}
-            """,
-            (int(job["plan_version"]), job["id"]),
+
+    def _check_plan(self, run, job, scope):
+        cleanup_id = run["id"]
+        pending, groups = self._review_groups(job["id"], scope)
+        if pending:
+            raise GachaError(
+                "CLEANUP_PREVIEW_STALE", "原图组确认状态已变化，请重新预览。",
+                details={"cleanup_id": cleanup_id, "pending_count": len(pending)},
+            )
+        if (int(run["storage_revision"]) != self.repo.get_storage_revision(job["id"])
+                or int(run["plan_version"]) != int(job["plan_version"])):
+            raise GachaError("CLEANUP_PREVIEW_STALE", "任务计划或留存版本已变化，请重新预览。")
+        export_protected = self.export_protected_ids(job["id"])
+        plan_items = []
+        after = None
+        while page := self.repo.cleanup_item_page(cleanup_id, limit=200, after=after):
+            plan_items.extend(page)
+            last = page[-1]
+            after = (last["source_order"], last["draw_no"], last["out_no"], last["output_id"])
+        candidate_ids = {
+            row["output_id"] for row in self._candidate_rows(job["id"])
+            if row["source_id"] in groups and not groups[row["source_id"]][1]
+            and self._healthy(row) and row["retention_state"] == RetentionState.RETAINED
+            and not row["selected"] and row["output_id"] not in export_protected
+        }
+        excluded = json.loads(run.get("protection_json") or "{}").get("excluded") or {}
+        expected_count = run["candidate_count"] + sum(
+            int(excluded.get(key) or 0) for key in ("file_missing", "file_changed", "not_regular")
         )
-        count = 0
-        for row in rows:
-            if row["review_decision"] is None:
-                continue
-            if int(row["selected"] or 0) == 1:
-                continue
-            if row["output_id"] in export_protected:
-                continue
-            count += 1
-        return count
+        if len(candidate_ids) != expected_count or any(row["output_id"] not in candidate_ids for row in plan_items):
+            raise GachaError("CLEANUP_PREVIEW_STALE", "候选范围已变化，请重新预览。")
+        confirmed = [row for row, exclusion in groups.values() if not exclusion]
+        recomputed = self._plan_payload(job, plan_items, confirmed, export_protected, run["storage_revision"], scope)
+        if sha256_text(canonical_json(recomputed)) != run["plan_hash"]:
+            raise GachaError("CLEANUP_PREVIEW_STALE", "入选、组确认或导出引用已变化，请重新预览。")
+        return plan_items
 
     def _revalidate_files(
         self, job: Mapping[str, Any], items: Sequence[Mapping[str, Any]]
@@ -1374,6 +1290,7 @@ class StorageCleanupManager:
                 recovery_required = True
                 return
             export_protected = self.export_protected_ids(job["id"])
+            current_group = {}
             last: Optional[tuple[int, int, int, str]] = None
             while not self._stop.is_set():
                 page = self.repo.cleanup_item_page(
@@ -1384,7 +1301,7 @@ class StorageCleanupManager:
                 for item in page:
                     if self._stop.is_set():
                         break
-                    outcome = self._process_item(job, run, item, export_protected)
+                    outcome = self._process_item(job, run, item, export_protected, current_group)
                     if outcome == "RECOVERY_REQUIRED":
                         recovery_required = True
                         break
@@ -1497,6 +1414,7 @@ class StorageCleanupManager:
         run: Mapping[str, Any],
         item: Mapping[str, Any],
         export_protected: set[str],
+        current_group: dict[str, Any],
     ) -> Optional[str]:
         output_id = item["output_id"]
         cleanup_id = run["id"]
@@ -1507,6 +1425,7 @@ class StorageCleanupManager:
                    d.id AS draw_id, d.draw_no, d.status AS draw_status, d.accepted_attempt_id,
                    a.id AS attempt_id, a.status AS attempt_status,
                    COALESCE(sel.selected,0) AS selected,
+                   COALESCE(m.version,0) AS review_version,
                    COALESCE(ret.state,'RETAINED') AS retention_state
               FROM outputs o
               JOIN attempts a ON a.id=o.attempt_id
@@ -1514,6 +1433,7 @@ class StorageCleanupManager:
               JOIN sources s ON s.id=d.source_id
               LEFT JOIN selections sel ON sel.output_id=o.id
               LEFT JOIN output_retention ret ON ret.output_id=o.id
+              LEFT JOIN source_review_state m ON m.source_id=s.id
              WHERE o.id=?
             """,
             (output_id,),
@@ -1524,13 +1444,7 @@ class StorageCleanupManager:
         if row["retention_state"] != RetentionState.RETAINED:
             return self._finish_item(cleanup_id, output_id, CleanupItemStatus.SKIPPED, "ALREADY_PURGED",
                                      "结果已处于清理/已清理状态，跳过。")
-        healthy = (
-            row["health"] == OutputHealth.VERIFIED
-            and row["draw_status"] == DrawStatus.SUCCEEDED
-            and row["accepted_attempt_id"] == row["attempt_id"]
-            and row["attempt_status"] == AttemptStatus.SUCCEEDED
-        )
-        if not healthy:
+        if not self._healthy(row):
             return self._finish_item(cleanup_id, output_id, CleanupItemStatus.SKIPPED, "NOT_ELIGIBLE",
                                      "结果已不再满足健康/接受条件。")
         if int(row["selected"] or 0) == 1:
@@ -1539,6 +1453,13 @@ class StorageCleanupManager:
         if output_id in export_protected:
             return self._finish_item(cleanup_id, output_id, CleanupItemStatus.SKIPPED, "PROTECTED_EXPORT",
                                      "结果被导出引用，已保护。")
+        identity = (row["source_id"], row["review_version"])
+        if current_group.get("identity") != identity:
+            current_group.update(identity=identity, row=self.repo.review_group(row["source_id"]))
+        group = current_group["row"]
+        if not group or self._group_exclusion(group, run["review_scope"]):
+            return self._finish_item(cleanup_id, output_id, CleanupItemStatus.SKIPPED, "NOT_ELIGIBLE",
+                                     "原图组已离开确认的清理范围，跳过。")
         path = self._candidate_path(job, item["rel_path"])
         try:
             info = os.lstat(path)

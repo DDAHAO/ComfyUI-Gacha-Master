@@ -148,6 +148,12 @@ export function openExportWizard(ctx, job, sources, { onDone } = {}) {
     const cutoff = draft.cutoff_summary || {};
     const previewSources = preview.sources || [];
     const reviews = new Map((draft.reviews || []).map((review) => [review.source_id, review]));
+    const omitted = preview.omitted_sources || [];
+    const omitGroups = omitted.reduce((counts, group) => ({
+      skipped: counts.skipped + Number(group.reason === "TEMPORARILY_SKIPPED"),
+      deferred: counts.deferred + Number(group.reason === "DEFERRED"),
+      selected: counts.selected + (group.selected_count || 0),
+    }), { skipped: 0, deferred: 0, selected: 0 });
     const missingReviews = previewSources.filter((source) => !reviews.has(source.source_id));
     const needsCutoff = Number(cutoff.pending_draws || 0) + Number(cutoff.unknown_draws || 0) + Number(cutoff.inflight_draws || 0) > 0;
     const allSkippedZero = draft.kind === "FINAL" && previewSources.length > 0
@@ -159,7 +165,10 @@ export function openExportWizard(ctx, job, sources, { onDone } = {}) {
       h("div", { class: "gm-export-summary" },
         h("div", { class: "gm-stat" }, h("span", null, "类型"), h("strong", null, draft.kind === "FINAL" ? "正式" : "临时")),
         h("div", { class: "gm-stat" }, h("span", null, "布局"), h("strong", null, draft.layout)),
-        h("div", { class: "gm-stat" }, h("span", null, "当前入选"), h("strong", null, String(preview.total_selected || 0))),
+        h("div", { class: "gm-stat" }, h("span", null, draft.kind === "FINAL" ? "可供本次审核" : "本次包含"), h("strong", null, String(preview.total_selected || 0))),
+        Number(preview.new_outputs || 0) > 0
+          ? h("div", { class: "gm-stat" }, h("span", null, "新增待看"), h("strong", null, String(preview.new_outputs)))
+          : null,
         h("div", { class: "gm-stat" }, h("span", null, "待执行 DRAW"), h("strong", null, String(cutoff.pending_draws || 0))),
         h("div", { class: "gm-stat" }, h("span", null, "UNKNOWN"), h("strong", null, String(cutoff.unknown_draws || 0))),
       ),
@@ -179,6 +188,10 @@ export function openExportWizard(ctx, job, sources, { onDone } = {}) {
             h("div", { class: "gm-export-review-name" },
               h("strong", null, `SRC-${String(source.source_order).padStart(4, "0")}`),
               h("span", { class: "gm-ellipsis", title: source.original_name }, source.original_name),
+              source.deferred ? badge("本任务暂不处理", "muted")
+                : source.review_decision === "SKIPPED" ? badge("筛选时已跳过", "muted")
+                  : source.review_decision === "SELECTED" ? badge("筛选时已选定", "ok") : null,
+              source.new_count ? badge(`新增 ${source.new_count} 张待看`, "warn") : null,
             ),
             h("div", { class: "gm-export-review-counts" },
               h("span", null, `入选 ${source.selected_count}`),
@@ -191,10 +204,10 @@ export function openExportWizard(ctx, job, sources, { onDone } = {}) {
               review ? badge(REVIEW_LABEL[review.decision] || review.decision, review.decision === "SELECTED" ? "ok" : "muted") : badge("未审核", "warn"),
             ),
             review ? null : h("div", { class: "gm-export-review-actions" },
-              button("确认入选", () => reviewSource(source, "SELECTED"), {
+              button("纳入本次导出", () => reviewSource(source, "SELECTED"), {
                 kind: "primary", disabled: busy || needsRefresh || source.selected_count === 0,
               }),
-              button("明确跳过", () => reviewSource(source, "SKIPPED"), { kind: "muted", disabled: busy || needsRefresh }),
+              button("本次导出略过", () => reviewSource(source, "SKIPPED"), { kind: "muted", disabled: busy || needsRefresh }),
             ),
           );
           table.appendChild(row);
@@ -202,16 +215,20 @@ export function openExportWizard(ctx, job, sources, { onDone } = {}) {
         body.appendChild(table);
       }
       body.appendChild(h("p", { class: "gm-help" },
-        `已审核 ${draft.reviews?.length || 0} / ${previewSources.length} 张原图。仅“查看过”或“有一张入选”不能替代正式审核；没有健康入选的原图需要明确跳过。`));
+        `已审核 ${draft.reviews?.length || 0} / ${previewSources.length} 组。本次可为每组确认纳入健康的候选勾选，或仅在本次导出略过该组。`));
     } else {
-      body.appendChild(h("p", { class: "gm-help" }, "临时导出不需要逐原图审核；确认后会冻结当前入选集合。"));
+      body.append(
+        h("p", { class: "gm-help" }, "临时导出包含范围内健康的已勾选结果，包括待组确认的候选。"),
+        h("p", { class: "gm-help" },
+          `已排除 ${omitGroups.skipped} 组已跳过、${omitGroups.deferred} 组暂不处理（其中勾选 ${omitGroups.selected} 张）。未勾选结果、异常结果和随后生成的结果也留待以后处理。`),
+      );
     }
 
     body.append(frag(
       needsCutoff ? h("label", { class: "gm-check-inline gm-warning" },
         cutoffCheck, "我确认本次只导出当前截止版本；后续新结果需要再次审核导出。") : null,
       allSkippedZero ? h("label", { class: "gm-check-inline gm-warning" },
-        zeroCheck, "本次正式导出包含 0 张图片，仅生成审核清单；我确认这不是图片交付。") : null,
+        zeroCheck, "确认本次只生成审核清单，图片数量为 0 张。") : null,
     ));
 
     footer.append(

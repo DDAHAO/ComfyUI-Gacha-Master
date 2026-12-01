@@ -46,16 +46,17 @@
 | `POST /sources/{id}/relocate` | 引用模式同哈希重定位 |
 | `POST /sources/{id}/append` | `{"count":n,"priority":"priority"\|"tail","expected_version":v}` |
 | `POST /sources/{id}/review` | 源图审核决定 |
-| `GET /sources/{id}/outputs` | 按 `(draw_no,out_no)` 稳定分页；`direction=forward\|backward` 支持反向页；返回 `next_cursor`/`prev_cursor`、`offset`、`total`；显式 `offset=N` 按过滤后序号定位（默认只列成功可用 OUT） |
+| `GET /sources/{id}/outputs` | 按 `(draw_no,out_no)` 分页，支持方向、游标及偏移。`review_view=all\|new\|selected` 控制组内范围 |
 | `GET /jobs/{id}/review-session` | 读取持久筛选会话、恢复上下文与全任务筛选汇总；没有会话时 `session=null`，不伪造位置 |
-| `POST /jobs/{id}/review-session` | `{"scope":"pending\|all","start_source_id":?}`；幂等创建/取得会话，已有会话不重置断点 |
-| `GET /jobs/{id}/review-sources` | 有界稳定 `source_order` 待筛导航：`scope=pending\|all`、`after_order`、`before_order`、`limit`；返回原图元数据、整组可用/已选统计、审核状态、`next_after_order`、`prev_before_order` 与汇总 |
-| `GET /sources/{id}/review-state` | 整组状态：可用数、已选数/已选 OUT ID（≤200，超出 `selected_truncated`）、结果/选择/计划版本、待生成 DRAW |
-| `PATCH /review-sessions/{id}/position` | `{"expected_version":v,"current_source_id":?,"current_output_id":?,"result_offset":n,"scope":?}`；只保存浏览位置，不确认原图、不改选择 |
-| `POST /review-sessions/{id}/decisions` | 组确认（两枚组按钮唯一入口）；完整版本信封 + `Idempotency-Key`；单事务写审核、继续边界和动作回执 |
+| `POST /jobs/{id}/review-session` | 创建或读取会话，显式 `restart` 可用预期版本重开范围 |
+| `GET /jobs/{id}/review-sources` | 按组状态过滤并分页，返回当前范围和全任务汇总 |
+| `GET /sources/{id}/review-state` | 整组状态和版本。可选 `view` 同时读取结果页 |
+| `PATCH /review-sessions/{id}/position` | 版本化保存浏览位置、结果视图及队列范围 |
+| `POST /review-sessions/{id}/decisions` | 带 `Idempotency-Key` 的事务化组决定与前进 |
 | `POST /review-sessions/{id}/back` | `{"expected_version":v}`；按会话历史返回上一组；不改已确认记录 |
 | `GET /sources/{id}/image`、`/thumbnail` | 受控原图/缩略图 |
 | `GET /outputs/{id}/image`、`/thumbnail` | 受控结果/缩略图 |
+| `GET /sources/{id}/preview`、`GET /outputs/{id}/preview` | 窗口用 JPEG 预览，`edge=640\|960\|1280`，默认 960 |
 | `PUT /outputs/{id}/selection` | `{"selected":true,"expected_version":v}` |
 | `POST /outputs/{id}/viewed` | 记录查看 |
 | `PUT /export-drafts/{id}/reviews/{source_id}` | 正式审核：确认入选或明确跳过 |
@@ -98,83 +99,60 @@
 
 ## 连续筛选会话与断点
 
-筛选进度以任务为单位保存在 SQLite（schema v3 的 `review_sessions`/`review_session_actions`），浏览器缓存不是权威来源。
+会话按任务唯一。SQLite 保存原图 ID、稳定原图序号、结果 ID、结果视图、筛选范围、回看历史和本轮操作计数。切换范围时显式开始新一轮，恢复时沿已保存的范围继续。组决定提交后保存下一组的身份，找不到该组时按稳定序号向前查找。到达队列末尾后，由用户决定是否重开一轮。
 
-### 会话 DTO 与恢复
+### 范围与分页
 
-`GET /jobs/{id}/review-session` 返回：
+`GET /jobs/{id}/review-sources` 支持以下范围。返回的 `filtered_sources` 及各项计数均按全任务原图组计算。
+
+| scope | 范围 |
+| --- | --- |
+| `all` | 全部有效原图，包含暂无结果和暂不处理的组 |
+| `pending` | 普通续筛范围。已跳过组及尚待确认且有可用结果的组 |
+| `skipped` | 已跳过组，包括可用结果已清理的组 |
+| `selected` | 当前勾选集合已确认的组 |
+| `new` | 有新增待看的组，可与已选定或已跳过重叠 |
+| `empty` | 暂无可用结果的组 |
+| `deferred` | 标记本任务暂不处理的组 |
+
+范围使用 `after_order` 或 `before_order` 做前后分页。`pending`、`skipped`、`selected`、`new` 和 `empty` 排除暂不处理的组。`review-state?view=all|new|selected&output_id=…&offset=…` 在同一读快照中返回组状态和结果页。浏览结果时优先按 OUT 身份恢复位置。
+
+### 导航与组决定
+
+- `POST /jobs/{id}/review-session` 接受 `scope`、可选 `start_source_id` 和 `start_output_id`。已有会话要重开范围时提交 `restart=true` 和 `expected_version`。
+- `PATCH /review-sessions/{id}/position` 提交 `expected_version`、当前原图和结果、`result_view` 和 `result_offset`。轻量保存可传 `lightweight=true`。浏览和勾选单独保存。
+- `POST /review-sessions/{id}/decisions` 在同一事务中校验会话当前原图及版本、应用决定、推进并写入动作回执。
 
 ```json
 {
-  "session": {
-    "id": "uuid", "job_id": "uuid", "scope": "pending", "version": 7,
-    "break_type": "IN_GROUP",
-    "current": {"source_id": "uuid", "source_order": 12, "output_id": "uuid", "result_offset": 50},
-    "confirmed": {"source_id": "uuid", "source_order": 11, "decision": "SELECTED",
-                  "result_revision": 10, "selection_version": 4, "plan_version": 2,
-                  "confirmed_at": "..."},
-    "history": [{"source_id": "uuid", "source_order": 10}],
-    "finished": false, "created_at": "...", "updated_at": "..."
-  },
-  "resume": {"mode": "IN_GROUP", "reason": "current_group", "source": { /* 原图 DTO */ },
-             "next_after_order": 12, "requeue_available": false},
-  "summary": {"pending_sources": 289, "confirmed_sources": 11, "selected_groups": 8,
-              "skipped_groups": 3, "no_result_sources": 4, "selected_outputs": 17,
-              "available_outputs": 900, "plan_version": 2},
-  "plan_version": 2, "job_id": "uuid"
+  "source_id": "uuid",
+  "decision": "SELECTED",
+  "expected_session_version": 7,
+  "expected_result_revision": 12,
+  "expected_selection_version": 4,
+  "expected_review_version": 1,
+  "expected_plan_version": 2,
+  "reason": null
 }
 ```
 
-- `break_type=IN_GROUP`：当前组未完成或正在复查；重启后回到 `current`（即使该组已被确认，用于显式返回复查）。
-- `break_type=AFTER_CONFIRMED`：组确认已提交；重启后从 `confirmed_source_order` 之后的下一个待处理组继续。
-- `resume.mode`：`IN_GROUP` / `NEXT_PENDING` / `FINISHED` / `NONE`。`FINISHED` 可带 `requeue_source`（更早组因新结果重新待筛时）。
-- `finished` 只在本轮没有下一待处理组时为 true；不是“某组刚确认”的同义词。
+- `SELECTED` 确认当前健康勾选集合，并处理截至当前结果版本的新增。`SKIPPED` 暂时放下整组，保留候选勾选和未处理的新增。
+- `ACK_NEW` 明确处理新增并保留现有决定。原有已选定组的集合变动后需要用 `SELECTED` 重新确认。
+- `DEFER` 和 `RESTORE` 切换可恢复的暂不处理标记。`NEXT` 仅前进，适用于浏览暂无可用结果等组。
+- `expected_plan_version` 保留在请求中供旧客户端兼容。组决定的并发校验依据当前会话、本组结果、勾选和筛选版本。增加计划本身对其他组的决定没有影响。正式导出冻结和清理计划各自继续校验其任务计划版本。
+- `Idempotency-Key` 和相同请求可安全重试。版本冲突返回 409，读取最新状态后再决定。响应含 `session`、`review`、`next`、`summary` 和可选 `lookahead`。
+- schema v5 迁移保留原选择、筛选决定、会话、动作回执。旧确认的结果归属优先按成功事件顺序恢复，独一的成功时间可作补充。顺序无法可靠归属的结果在确有活动版本差时会保守显示为待看。
 
-### 位置保存
+### 导出范围
 
-```json
-PATCH /review-sessions/{id}/position
-{"expected_version": 7, "current_source_id": "uuid", "current_output_id": "uuid",
- "result_offset": 50, "scope": "pending"}
-```
-
-- 每次成功保存 `version+1`；版本不一致返回 409 `VERSION_CONFLICT`，附当前 session/汇总，不自动覆盖。
-- `current_output_id` 必须属于 `current_source_id` 且是健康可用结果；否则 409，位置不写。
-- 切到新原图时服务器把旧当前组压入有界历史；`POST /review-sessions/{id}/back` 弹回上一组并设 `IN_GROUP`。
-- 位置保存**不会**创建 `source_reviews`、不会修改入选、不会启动/暂停任务。
-
-### 组确认事务
-
-```json
-POST /review-sessions/{id}/decisions
-Idempotency-Key: uuid
-{"source_id": "uuid", "decision": "SELECTED",
- "expected_session_version": 7,
- "expected_result_revision": 12,
- "expected_selection_version": 4,
- "expected_plan_version": 2,
- "reason": null}
-```
-
-- 四个预期版本都必须提交；`0` 是合法值（结果为 0/选择版本 0），漏传/部分提交返回 400。
-- `SELECTED` 要求该原图整组至少 1 个健康、被接受且已保存的入选 OUT；`SKIPPED` 要求整组 0 入选。统计覆盖所有结果页，不只当前 50 张。
-- 服务器在同一 `BEGIN IMMEDIATE` 事务内：校验会话版本和三个业务版本 → 校验整组入选数 → `INSERT/UPDATE source_reviews` → 更新会话 `AFTER_CONFIRMED`/确认边界/完成标记 → 写动作回执。任一步失败全部回滚。
-- 成功响应包含 `session`、`review`（实际决定与 `selected_output_ids`）、`next`（`NEXT_PENDING` 或 `FINISHED`）和汇总。
-- 同一 `Idempotency-Key` 同内容重试返回原结果（`idempotent=true`），不会再次推进；同 key 不同内容 409 `IDEMPOTENCY_CONFLICT`。响应丢失后，同一原图/版本/决定的新动作也会返回幂等结果而不推进。
-- 过期会话/业务版本且不匹配已提交记录时返回 409；客户端必须回读，不得自动重发旧决定。
-- 组确认不删除原图/结果、不取消入选、不触发导出；正式导出仍使用独立的导出草稿/逐源审核/冻结规则。
-
-### 一致性与备份
-
-- 会话按任务唯一（`UNIQUE(job_id)`），任务之间互不影响；逻辑移除原图保留编号，恢复时按稳定 `source_order` 定位下一组。
-- 会话表随主数据库一起进入一致性备份/恢复；恢复旧备份后从备份时点的断点继续。
-- 迁移为 schema v3 增量迁移；失败回滚不留半张表，旧任务无会话时 UI 显示“连续筛选”。
+临时导出包含健康的已勾选结果，并在预览和冻结清单中列出因已跳过或暂不处理而省略的组。正式导出继续逐组明确冻结本批包含及略过的范围。导出决定独立保存，筛选中的跳过仍可回看。
 
 ## 存储清理（按任务删除未入选结果）
 
 ### 目标与不可逆性
 
-- 只处理当前任务中 **已完成筛选组** 内、**未入选**、**未被任何导出/草稿引用**、健康且被接受的成功 OUT。
+- 默认范围为已选定且新增已处理的组。暂时跳过组可单独预览清理。暂不处理组受保护。
+- 两种范围都只处理未入选、未被导出或草稿引用且健康的已接受 OUT。
 - 删除是**永久删除**，不提供撤销；数据库备份只保存记录，不包含结果图片，不能恢复被删除文件。
 - 原图/快照、入选 OUT、导出成品、清单/收据、工作流、种子、DB、备份和日志都不在本功能删除范围。
 
@@ -183,7 +161,7 @@ Idempotency-Key: uuid
 ```json
 POST /jobs/{job_id}/cleanup/preview
 Idempotency-Key: optional
-{}
+{"scope":"selected"}
 ```
 
 成功时 `data` 包含：
@@ -198,12 +176,12 @@ Idempotency-Key: optional
 | `protected_export_count` | 未入选但被历史导出成员/有效草稿引用的 OUT 数 |
 | `excluded` | 异常、未确认、已清理、文件缺失/变化等排除计数 |
 | `overlap_note` | 保护与排除口径说明；分类可重叠，不相加为总数 |
-| `all_skipped` | 全部适用原图组都被明确跳过（不能从 0 入选推导） |
+| `review_scope` | 清理范围，`selected` 或 `skipped` |
 | `plan_token` | 仅返回一次的确认令牌；服务器只保存其哈希 |
 | `expires_at` | 预览有效期（15 分钟） |
 | `storage_revision` | 留存版本；变化后必须重新预览 |
 
-阻止条件使用 `CLEANUP_NOT_ELIGIBLE`（409），`details.next_action` 为 `continue_review` 时表示仍有原图组未按当前 `result_revision + selection_version + plan_version` 确认的原图组，界面应回到“继续筛选”。其余阻止原因包括任务非 COMPLETED/仍有运行意图、PENDING/活动/UNKNOWN/RECONCILING 执行、占用执行槽、导出冻结/复制/待恢复、已有清理占用、导出引用数据无法解析。
+默认范围仍要求处理有可用结果但尚无明确决定的组。该情况返回 `CLEANUP_NOT_ELIGIBLE` 和 `details.next_action=continue_review`。任务运行、待核实执行、导出未完成、清理占用和导出引用数据异常也会阻止清理。
 
 ### 确认
 
@@ -218,6 +196,7 @@ Idempotency-Key: required by UI
 ```
 
 - `confirm_permanent_delete` 必须是严格布尔 `true`；缺失/false 返回 400。
+- `skipped` 范围还需提交 `confirm_skipped_scope=true`。
 - 令牌/候选数/计划哈希/选择/组确认/导出引用/文件身份/`storage_revision` 任一变化返回 `CLEANUP_PREVIEW_STALE`（409），**在删除第一张前拒绝**。
 - 成功后返回 202；同一 `Idempotency-Key` 同内容重试返回**同一运行的最新状态**；同 key 不同内容返回 409 `IDEMPOTENCY_CONFLICT`。
 - 一个实例一次只允许一个结果清理执行；占用是持久记录，进程重启由启动对账解除。清理与实例内生成投递、导出冻结/复制串行；清理期间目标任务的启动/追加/重选/组确认以及导出冻结、备份恢复、设置迁移返回 `STORAGE_BUSY`（409）。

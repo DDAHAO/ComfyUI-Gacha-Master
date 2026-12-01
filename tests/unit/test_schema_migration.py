@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 import shutil
 import sqlite3
 import sys
@@ -68,7 +69,7 @@ class SchemaMigrationTests(unittest.TestCase):
         db = Database(self.db_path)
         db.open()
         try:
-            self.assertEqual(db.schema_version, 4)
+            self.assertEqual(db.schema_version, 5)
             self.assertIn("creation_progress", db.query_one(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='creation_progress'"
             )[0])
@@ -85,12 +86,13 @@ class SchemaMigrationTests(unittest.TestCase):
             self.assertEqual(int(source["result_revision"]), 3)
             self.assertEqual(int(source["selection_version"]), 2)
             rows = db.query_all("SELECT version, checksum FROM schema_migrations ORDER BY version")
-            self.assertEqual([int(row["version"]) for row in rows], [1, 2, 3, 4])
+            self.assertEqual([int(row["version"]) for row in rows], [1, 2, 3, 4, 5])
             self.assertEqual(rows[0]["checksum"], schema_checksum(1))
             self.assertEqual(rows[1]["checksum"], schema_checksum(2))
             self.assertEqual(rows[2]["checksum"], schema_checksum(3))
             self.assertEqual(rows[3]["checksum"], schema_checksum(4))
-            self.assertEqual(current_schema_version(db._conn), 4)
+            self.assertEqual(rows[4]["checksum"], schema_checksum(5))
+            self.assertEqual(current_schema_version(db._conn), 5)
         finally:
             db.close()
 
@@ -133,7 +135,7 @@ class SchemaMigrationTests(unittest.TestCase):
                 )
             result = manager.restore("old-backup")
             self.assertEqual(result["schema_version"], 1)
-            self.assertEqual(db.schema_version, 4)
+            self.assertEqual(db.schema_version, 5)
             self.assertIsNotNone(db.query_one("SELECT id FROM jobs WHERE id='job-1'"))
             self.assertIsNotNone(
                 db.query_one("SELECT name FROM sqlite_master WHERE name='creation_progress'")
@@ -192,15 +194,15 @@ class SchemaMigrationTests(unittest.TestCase):
         db = Database(self.db_path)
         db.open()
         try:
-            self.assertEqual(db.schema_version, 4)
+            self.assertEqual(db.schema_version, 5)
         finally:
             db.close()
 
-    def test_v3_schema_can_be_applied_to_an_empty_database(self):
+    def test_latest_schema_can_be_created_in_an_empty_database(self):
         db = Database(self.db_path)
         db.open()
         try:
-            self.assertEqual(db.schema_version, 4)
+            self.assertEqual(db.schema_version, 5)
             tables = {
                 row[0]
                 for row in db.query_all("SELECT name FROM sqlite_master WHERE type='table'")
@@ -208,9 +210,92 @@ class SchemaMigrationTests(unittest.TestCase):
             self.assertTrue({
                 "jobs", "sources", "draws", "outputs", "creation_progress",
                 "review_sessions", "review_session_actions",
+                "source_review_state",
                 "output_retention", "cleanup_runs", "cleanup_items",
                 "job_storage_state", "maintenance_state",
             } <= tables)
+        finally:
+            db.close()
+
+    def test_v4_review_migration_uses_acceptance_order_and_preserves_bookmarks(self):
+        make_v1(self.db_path)
+        stamp = "2026-01-04T00:00:00Z"
+        conn = sqlite3.connect(self.db_path)
+        try:
+            for version, script in ((2, SCHEMA_V2), (3, SCHEMA_V3), (4, SCHEMA_V4)):
+                conn.executescript(script)
+                conn.execute("INSERT INTO schema_migrations VALUES (?,?,?)", (version, stamp, schema_checksum(version)))
+            conn.execute("UPDATE jobs SET plan_version=3 WHERE id='job-1'")
+            for order in (2, 3):
+                conn.execute(
+                    "INSERT INTO sources(id, job_id, source_order, original_name, size, sha256, width, height, "
+                    "image_format,status,result_revision,selection_version,created_at) "
+                    "VALUES (?,'job-1',?,'legacy.png',10,'sha',4,4,'PNG','ACTIVE',1,1,?)",
+                    (f"src-{order}", order, stamp),
+                )
+            for index, source, draw_no, kind in (
+                (1, 1, 1, "INITIAL"), (2, 1, 3, "APPEND"), (3, 1, 2, "INITIAL"),
+                (4, 2, 1, "INITIAL"), (5, 3, 1, "INITIAL"),
+            ):
+                block, draw, attempt, output = (f"{prefix}-{index}" for prefix in ("block", "draw", "attempt", "out"))
+                conn.execute(
+                    "INSERT INTO blocks(id,job_id,source_id,kind,priority,enqueue_seq,created_at) "
+                    "VALUES (?,'job-1',?,?,1,?,?)", (block, f"src-{source}", kind, index, stamp),
+                )
+                conn.execute(
+                    "INSERT INTO draws(id,job_id,source_id,block_id,draw_no,status,accepted_attempt_id,succeeded_at,created_at,updated_at) "
+                    "VALUES (?,'job-1',?,?,?,'SUCCEEDED',?,?,?,?)", (draw, f"src-{source}", block, draw_no, attempt, stamp, stamp, stamp),
+                )
+                conn.execute(
+                    "INSERT INTO attempts(id,draw_id,attempt_no,expected_prompt_id,boot_id,status,execution_hash,source_hash,attempt_dir,created_at,updated_at) "
+                    "VALUES (?,?,1,?,'boot','SUCCEEDED','h','sha','/isolated',?,?)", (attempt, draw, attempt, stamp, stamp),
+                )
+                conn.execute(
+                    "INSERT INTO outputs(id,attempt_id,out_no,rel_path,sha256,size,width,height,health,created_at) "
+                    "VALUES (?,?,1,?,'sha',10,4,4,'VERIFIED',?)", (output, attempt, f"{output}.png", stamp),
+                )
+                conn.execute("INSERT INTO selections(output_id,selected,updated_at,version) VALUES (?,?,?,1)",
+                             (output, index in (1, 5), stamp))
+                conn.execute(
+                    "INSERT INTO events(job_id,entity_type,entity_id,action,related_id,created_at) "
+                    "VALUES ('job-1','DRAW',?,'DRAW_SUCCEEDED',?,?)", (draw, attempt, stamp),
+                )
+            conn.execute(
+                "INSERT INTO source_reviews VALUES ('old-selected','src-1',2,2,2,'SELECTED',NULL,?)", (stamp,),
+            )
+            conn.execute(
+                "INSERT INTO source_reviews VALUES ('old-skipped','src-2',1,0,1,'SKIPPED','later',?)", (stamp,),
+            )
+            conn.execute(
+                "INSERT INTO review_sessions(id,job_id,scope,version,current_source_id,current_source_order,"
+                "current_output_id,result_offset,created_at,updated_at) "
+                "VALUES ('session','job-1','all',7,'src-1',1,'out-2',2,?,?)", (stamp, stamp),
+            )
+            conn.execute(
+                "INSERT INTO review_session_actions VALUES "
+                "('receipt','session','job-1','action','DECISION','src-2','SKIPPED','previous-hash','{}',?)", (stamp,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        db = Database(self.db_path)
+        db.open()
+        try:
+            repo = Repository(db)
+            self.assertEqual(repo.review_group("src-1")["review_decision"], "SELECTED")
+            self.assertEqual(repo.review_group("src-2")["review_decision"], "SKIPPED")
+            self.assertIsNone(repo.review_group("src-3")["review_decision"])
+            self.assertEqual(repo.review_group("src-3")["selected_count"], 1)
+            self.assertEqual([row["id"] for row in repo.list_outputs_for_source("src-1", review_view="new")], ["out-3"])
+            session = repo.get_review_session("job-1")
+            self.assertEqual((session["version"], session["scope"], session["current_output_id"]), (7, "all", "out-2"))
+            self.assertEqual(repo.get_review_action("session", "action")["id"], "receipt")
+            self.assertEqual(db.query_one("PRAGMA integrity_check")[0], "ok")
+            self.assertEqual(db.query_all("PRAGMA foreign_key_check"), [])
+            backups = list(Path(self.db_path).parent.glob("pre-schema-*.sqlite3"))
+            self.assertEqual(len(backups), 1)
+            with sqlite3.connect(backups[0]) as previous:
+                self.assertEqual(current_schema_version(previous), 4)
         finally:
             db.close()
 

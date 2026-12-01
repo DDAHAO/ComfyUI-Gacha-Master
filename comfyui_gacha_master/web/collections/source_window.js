@@ -9,16 +9,19 @@ export const SOURCE_PAGE_SIZE = 40;
 export const MAX_SOURCE_PAGE_STARTS = 5000;
 
 export class SourceWindow {
-  constructor({ api, jobId, pageSize = SOURCE_PAGE_SIZE, onEvent } = {}) {
+  constructor({ api, jobId, pageSize = SOURCE_PAGE_SIZE, onEvent, scope = null } = {}) {
     if (!api || !jobId) throw new Error("SourceWindow requires api and jobId");
     this.api = api;
     this.jobId = jobId;
     this.pageSize = Math.max(1, Math.min(200, Number(pageSize) || SOURCE_PAGE_SIZE));
     this.onEvent = onEvent;
+    this.scope = scope;
     this.items = [];
     this.totalSources = 0;
     this.activeSources = 0;
     this.removedSources = 0;
+    this.filteredSources = 0;
+    this.summary = null;
     this.loaded = false;
     this.loading = false;
     this.error = null;
@@ -33,7 +36,7 @@ export class SourceWindow {
     this._lastPayload = null;
   }
 
-  get hasPrev() { return this.pageIndex > 0 || Boolean(this.jumpOrigin); }
+  get hasPrev() { return this.pageIndex > 0 || Boolean(this.jumpOrigin || this._prevBefore); }
   get hasNext() { return this._hasNext; }
   get pageLabel() {
     return this.jumpOrigin
@@ -54,11 +57,14 @@ export class SourceWindow {
     }
   }
 
-  async _fetch(afterOrder) {
-    return this.api.sources(this.jobId, afterOrder, this.pageSize);
+  async _fetch(afterOrder, beforeOrder, signal) {
+    if (this.scope === null) return this.api.sources(this.jobId, afterOrder, this.pageSize, { signal });
+    return this.api.reviewSources(this.jobId, {
+      scope: this.scope, afterOrder: beforeOrder ? undefined : afterOrder, beforeOrder, limit: this.pageSize, signal,
+    });
   }
 
-  async loadPage(index, { afterOrder = null, force = false } = {}) {
+  async loadPage(index, { afterOrder = null, beforeOrder, force = false } = {}) {
     if (this._destroyed) return;
     if (this.loading && !force) return;
     this._abort?.abort();
@@ -72,11 +78,11 @@ export class SourceWindow {
     this.error = null;
     this.emit("loading");
     try {
-      const payload = await this._fetch(start);
+      const payload = await this._fetch(start, beforeOrder, controller.signal);
       if (this._destroyed || token !== this._token) return;
       this.items = payload.items || [];
       this.pageIndex = index;
-      this._starts[index] = start;
+      this._starts[index] = beforeOrder && this.items.length ? this.items[0].source_order - 1 : start;
       if (index === 0 && start === 0) this.jumpOrigin = null;
       this._hasNext = Boolean(payload.next_after_order);
       if (this._hasNext) {
@@ -88,6 +94,9 @@ export class SourceWindow {
       this.totalSources = Number(payload.total_sources ?? this.totalSources ?? 0);
       this.activeSources = Number(payload.active_sources ?? this.items.length);
       this.removedSources = Number(payload.removed_sources ?? 0);
+      this.filteredSources = Number(payload.filtered_sources ?? this.activeSources);
+      this.summary = payload.summary || null;
+      this._prevBefore = payload.prev_before_order;
       this.loaded = true;
       this.loading = false;
       this._lastPayload = payload;
@@ -116,6 +125,9 @@ export class SourceWindow {
 
   async prev() {
     if (this.loading) return;
+    if (this.scope !== null && this._prevBefore) {
+      return this.loadPage(Math.max(0, this.pageIndex - 1), { beforeOrder: this._prevBefore });
+    }
     if (this.pageIndex <= 0) {
       if (this.jumpOrigin) return this.first();
       return;
@@ -146,6 +158,17 @@ export class SourceWindow {
     return this.loadPage(this.pageIndex, { afterOrder: start, force: true });
   }
 
+  async setScope(scope) {
+    if (scope === this.scope) return;
+    this.scope = scope;
+    this.jumpOrigin = null;
+    this.items = [];
+    this.pageIndex = 0;
+    this._hasNext = false;
+    this._prevBefore = null;
+    return this.loadFirst({ force: true });
+  }
+
   /** Apply a fresh page payload without another request (e.g. after append). */
   apply(payload) {
     if (!payload) return;
@@ -153,6 +176,8 @@ export class SourceWindow {
     this.totalSources = Number(payload.total_sources ?? this.totalSources ?? 0);
     this.activeSources = Number(payload.active_sources ?? this.items.length);
     this.removedSources = Number(payload.removed_sources ?? 0);
+    this.filteredSources = Number(payload.filtered_sources ?? this.activeSources);
+    this.summary = payload.summary || this.summary;
     this._hasNext = Boolean(payload.next_after_order);
     this.loaded = true;
     this._lastPayload = payload;

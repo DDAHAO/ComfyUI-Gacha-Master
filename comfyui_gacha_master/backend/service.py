@@ -25,7 +25,7 @@ from .deletion import JobDeletion
 from .errors import GachaError, conflict, not_found
 from .images import validate_image_bytes
 from .inputs import ImageInfo, InputManager
-from .repository import Repository
+from .repository import REVIEW_OUTPUT_VIEWS, Repository
 from .states import (
     AttemptStatus,
     CreationControl,
@@ -35,7 +35,6 @@ from .states import (
     ExportLayout,
     JobStatus,
     OutputHealth,
-    ReviewDecision,
     RunIntent,
     SourceStatus,
 )
@@ -138,6 +137,8 @@ def output_dto(output: dict[str, Any]) -> dict[str, Any]:
     retention_state = output.get("retention_state") or "RETAINED"
     return {
         "id": output["id"],
+        "source_id": output.get("source_id"),
+        "is_new": bool(output.get("is_new")),
         "attempt_id": output["attempt_id"],
         "out_no": output["out_no"],
         "draw_no": output.get("draw_no"),
@@ -1107,8 +1108,11 @@ class Service:
             return self.source_detail(source_id)
 
     # ---------------------------------------------------------- selection
-    def set_selection(self, output_id: str, selected: bool, *, expected_version: Optional[int] = None) -> dict[str, Any]:
-        with self.write_lock:
+    def set_selection(
+        self, output_id: str, selected: bool, *, expected_version: Optional[int] = None,
+        review_group: bool = False,
+    ) -> dict[str, Any]:
+        with self.write_lock, self.db.tx() as conn:
             output = self.repo.get_output(output_id)
             if output is None:
                 raise not_found("输出不存在。", output_id=output_id)
@@ -1142,22 +1146,25 @@ class Service:
                         details={"output_id": output_id},
                     )
             existing = self.repo.get_selection(output_id)
-            if existing is not None and bool(existing["selected"]) == bool(selected) and not (
+            unchanged = existing is not None and bool(existing["selected"]) == bool(selected) and not (
                 expected_version is not None and int(expected_version) != int(existing["version"])
-            ):
-                return {
-                    "output_id": output_id,
-                    "selected": bool(existing["selected"]),
-                    "version": existing["version"],
-                    "idempotent": True,
-                }
-            row = self.repo.set_selection(output_id, selected=selected, expected_version=expected_version)
-            return {
+            )
+            row = existing if unchanged else self.repo.set_selection(
+                output_id, selected=selected, expected_version=expected_version,
+            )
+            response = {
                 "output_id": output_id,
                 "selected": bool(row["selected"]),
                 "version": row["version"],
-                "idempotent": False,
+                "idempotent": unchanged,
             }
+            if review_group:
+                source_id = conn.execute(
+                    "SELECT d.source_id FROM draws d JOIN attempts a ON a.draw_id=d.id WHERE a.id=?",
+                    (output["attempt_id"],),
+                ).fetchone()[0]
+                response["group"] = self.review.source_state(source_id, compact=True)
+            return response
 
     def mark_viewed(self, output_id: str) -> dict[str, Any]:
         if self.repo.get_output(output_id) is None:
@@ -1166,82 +1173,14 @@ class Service:
         return {"output_id": output_id, "viewed_at": row.get("viewed_at"), "version": row.get("version")}
 
     def confirm_source_review(
-        self,
-        source_id: str,
-        *,
-        decision: str,
-        reason: Optional[str] = None,
+        self, source_id: str, *, decision: str, reason: Optional[str] = None,
     ) -> dict[str, Any]:
-        if decision not in {ReviewDecision.SELECTED, ReviewDecision.SKIPPED}:
-            raise GachaError("BAD_REQUEST", "审核决定无效。")
-        source = self.repo.get_source(source_id)
-        if source is None:
-            raise not_found("原图不存在。", source_id=source_id)
-        job = self._job_or_404(source["job_id"])
-        self.repo.assert_maintenance_free(job_id=job["id"])
-        review_id = _stable_id(
-            f"review/{source_id}/{source['result_revision']}/{source['selection_version']}/{job['plan_version']}"
-        )
-        with self.db.tx() as conn:
-            self.repo.assert_maintenance_free(job_id=job["id"], conn=conn)
-            conn.execute(
-                """
-                INSERT INTO source_reviews(id, source_id, result_revision, selection_version, plan_version, decision, reason, confirmed_at)
-                VALUES (?,?,?,?,?,?,?,?)
-                ON CONFLICT(source_id, result_revision, selection_version, plan_version)
-                DO UPDATE SET decision=excluded.decision, reason=excluded.reason, confirmed_at=excluded.confirmed_at
-                """,
-                (
-                    review_id,
-                    source_id,
-                    int(source["result_revision"]),
-                    int(source["selection_version"]),
-                    int(job["plan_version"]),
-                    decision,
-                    reason,
-                    utc_now(),
-                ),
-            )
-        return {
-            "source_id": source_id,
-            "decision": decision,
-            "result_revision": source["result_revision"],
-            "selection_version": source["selection_version"],
-            "plan_version": job["plan_version"],
-        }
+        return self.review.confirm_source(source_id, decision, reason)
 
     def source_review_status(self, source: Mapping[str, Any], job: Mapping[str, Any]) -> dict[str, Any]:
-        row = self.db.query_one(
-            "SELECT * FROM source_reviews WHERE source_id=? AND result_revision=? AND selection_version=? AND plan_version=?",
-            (
-                source["id"],
-                int(source["result_revision"]),
-                int(source["selection_version"]),
-                int(job["plan_version"]),
-            ),
-        )
-        summary = self.repo.source_summary(source["id"])
-        if row is not None:
-            status = "reviewed"
-            decision = row["decision"]
-        elif summary.get("selected", 0) > 0:
-            status = "selected_pending_review"
-            decision = None
-        else:
-            viewed = self.db.query_one(
-                "SELECT COUNT(*) FROM selections s JOIN outputs o ON o.id=s.output_id "
-                "JOIN attempts a ON a.id=o.attempt_id JOIN draws d ON d.id=a.draw_id "
-                "WHERE d.source_id=? AND s.viewed_at IS NOT NULL",
-                (source["id"],),
-            )
-            if int(viewed[0] or 0) > 0:
-                status = "viewed_no_selection"
-            elif summary.get("available", 0) > 0:
-                status = "available_unreviewed"
-            else:
-                status = "unreviewed"
-            decision = None
-        return {"status": status, "decision": decision, "confirmed_at": row["confirmed_at"] if row else None}
+        from .review import review_status
+
+        return review_status(self.repo.review_group(source["id"]) or {})
 
     # --------------------------------------------------------------- read
     def job_detail(self, job_id: str) -> dict[str, Any]:
@@ -1349,60 +1288,66 @@ class Service:
         cursor_out_no: int = 0,
         direction: str = "forward",
         offset: Optional[int] = None,
+        review_view: str = "all",
     ) -> dict[str, Any]:
-        source = self.repo.get_source(source_id)
-        if source is None:
-            raise not_found("原图不存在。", source_id=source_id)
-        if direction not in {"forward", "backward"}:
-            raise GachaError("BAD_REQUEST", "direction 只能是 forward 或 backward。")
-        page_size = max(1, min(int(limit), 200))
-        if offset is not None and (isinstance(offset, bool) or int(offset) < 0):
-            raise GachaError("BAD_REQUEST", "offset 必须是非负整数。")
-        rows = self.repo.list_outputs_for_source(
-            source_id,
-            include_unhealthy=include_unhealthy,
-            limit=page_size,
-            cursor_draw_no=cursor_draw_no,
-            cursor_out_no=cursor_out_no,
-            direction=direction,
-            offset=None if offset is None else int(offset),
-        )
-        items = [output_dto(row) for row in rows]
-        min_cursor, max_cursor = self.repo.output_cursor_bounds(
-            source_id, include_unhealthy=include_unhealthy
-        )
-        next_cursor = prev_cursor = None
-        if rows:
-            first = (int(rows[0]["draw_no"]), int(rows[0]["out_no"]))
-            last = (int(rows[-1]["draw_no"]), int(rows[-1]["out_no"]))
-            if min_cursor is not None and min_cursor < first:
-                prev_cursor = {"draw_no": first[0], "out_no": first[1]}
-            if max_cursor is not None and last < max_cursor:
-                next_cursor = {"draw_no": last[0], "out_no": last[1]}
-        total = self.repo.count_outputs_for_source(
-            source_id, include_unhealthy=include_unhealthy
-        )
-        if offset is not None:
-            actual_offset = int(offset)
-        elif rows:
-            actual_offset = self.repo.count_outputs_before(
+        if review_view not in REVIEW_OUTPUT_VIEWS:
+            raise GachaError("BAD_REQUEST", "结果查看范围无效。")
+        with self.db.read():
+            source = self.repo.get_source(source_id)
+            if source is None:
+                raise not_found("原图不存在。", source_id=source_id)
+            if direction not in {"forward", "backward"}:
+                raise GachaError("BAD_REQUEST", "direction 只能是 forward 或 backward。")
+            page_size = max(1, min(int(limit), 200))
+            if offset is not None and (isinstance(offset, bool) or int(offset) < 0):
+                raise GachaError("BAD_REQUEST", "offset 必须是非负整数。")
+            rows = self.repo.list_outputs_for_source(
                 source_id,
-                draw_no=int(rows[0]["draw_no"]),
-                out_no=int(rows[0]["out_no"]),
                 include_unhealthy=include_unhealthy,
+                limit=page_size,
+                cursor_draw_no=cursor_draw_no,
+                cursor_out_no=cursor_out_no,
+                direction=direction,
+                review_view=review_view,
+                offset=None if offset is None else int(offset),
             )
-        else:
-            actual_offset = 0
-        return {
-            "items": items,
-            "next_cursor": next_cursor,
-            "prev_cursor": prev_cursor,
-            "direction": direction,
-            "page_size": page_size,
-            "offset": actual_offset,
-            "total": total,
-            "event_seq": self.repo.last_event_seq(),
-        }
+            items = [output_dto(row) for row in rows]
+            min_cursor, max_cursor = self.repo.output_cursor_bounds(
+                source_id, include_unhealthy=include_unhealthy, review_view=review_view
+            )
+            next_cursor = prev_cursor = None
+            if rows:
+                first = (int(rows[0]["draw_no"]), int(rows[0]["out_no"]))
+                last = (int(rows[-1]["draw_no"]), int(rows[-1]["out_no"]))
+                if min_cursor is not None and min_cursor < first:
+                    prev_cursor = {"draw_no": first[0], "out_no": first[1]}
+                if max_cursor is not None and last < max_cursor:
+                    next_cursor = {"draw_no": last[0], "out_no": last[1]}
+            total = self.repo.count_outputs_for_source(
+                source_id, include_unhealthy=include_unhealthy, review_view=review_view
+            )
+            if offset is not None:
+                actual_offset = int(offset)
+            elif rows:
+                actual_offset = self.repo.count_outputs_before(
+                    source_id,
+                    draw_no=int(rows[0]["draw_no"]),
+                    out_no=int(rows[0]["out_no"]),
+                    include_unhealthy=include_unhealthy,
+                    review_view=review_view,
+                )
+            else:
+                actual_offset = 0
+            return {
+                "items": items,
+                "next_cursor": next_cursor,
+                "prev_cursor": prev_cursor,
+                "direction": direction,
+                "page_size": page_size,
+                "offset": actual_offset,
+                "total": total,
+                "event_seq": self.repo.last_event_seq(),
+            }
 
     def output_states(self, source_id: str, output_ids: Sequence[str]) -> dict[str, Any]:
         """Lightweight consistent state for a bounded set of loaded OUTs."""

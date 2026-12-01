@@ -68,9 +68,12 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
     def confirm_groups(self, decisions=None):
         decisions = decisions or {}
         for source in self.sources:
-            self.svc.confirm_source_review(
-                source["id"], decision=decisions.get(source["id"], "SKIPPED")
-            )
+            decision = decisions.get(source["id"], "SELECTED")
+            if decision == "SELECTED":
+                available = self.outputs(source)
+                if not any(output["selected"] for output in available):
+                    self.select(available[-1])
+            self.svc.confirm_source_review(source["id"], decision=decision)
 
     def job_row(self):
         return self.svc.repo.get_job(self.job["id"])
@@ -109,10 +112,11 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
     async def test_preview_and_execute_deletes_only_unselected(self):
         selected = self.outputs(self.sources[0])[0]
         self.select(selected)
-        self.confirm_groups({self.sources[0]["id"]: "SELECTED"})
+        self.confirm_groups({source["id"]: "SKIPPED" for source in self.sources[1:]})
+        protected = [item for source in self.sources[1:] for item in self.outputs(source)]
         before = {
             output["id"]: (self.path_for(output), _file_hash(self.path_for(output)))
-            for output in self.all_outputs()
+            for output in self.outputs(self.sources[0])
             if output["id"] != selected["id"]
         }
         manifest_paths = []
@@ -136,6 +140,8 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         for output_id, (path, digest) in before.items():
             self.assertFalse(os.path.exists(path), output_id)
         self.assertTrue(os.path.isfile(self.path_for(selected)))
+        self.assertTrue(all(os.path.isfile(self.path_for(output)) for output in protected))
+        self.assertEqual(preview["excluded"]["skipped_protected"], len(protected))
         self.assertEqual(_file_hash(self.path_for(selected)), selected["sha256"])
         for path, digest in manifest_hashes.items():
             self.assertTrue(os.path.isfile(path))
@@ -148,7 +154,7 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job_after["summary"]["succeeded"], job_before["summary"]["succeeded"])
         self.assertEqual(job_after["summary"]["out_total"], job_before["summary"]["out_total"])
         self.assertEqual(job_after["summary"]["out_purged"], len(before))
-        self.assertEqual(job_after["summary"]["out_available"], 1)
+        self.assertEqual(job_after["summary"]["out_available"], 1 + len(protected))
         self.assertEqual(job_after["summary"]["selected"], 1)
         journal = os.path.join(
             self.h.runtime.paths.jobs_root, self.job["id"], "cleanup", preview["id"]
@@ -195,18 +201,28 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
             self.h.runtime.db.query_one("SELECT COUNT(*) FROM cleanup_runs")[0], 0
         )
 
-    async def test_all_skipped_covers_every_output_and_keeps_the_decision(self):
-        self.confirm_groups()
+    async def test_skipped_group_cleanup_requires_a_separate_scope_and_confirmation(self):
+        self.confirm_groups({source["id"]: "SKIPPED" for source in self.sources})
         before = self.all_outputs()
-        preview = self.cleanup.preview(self.job["id"])
+        default = self.cleanup.preview(self.job["id"])
+        self.assertEqual(default["candidate_count"], 0)
+        self.assertEqual(default["excluded"]["skipped_protected"], len(before))
+        preview = self.cleanup.preview(self.job["id"], scope="skipped")
         self.assertTrue(preview["all_skipped"])
         self.assertEqual(preview["candidate_count"], len(before))
-        run = None
+        with self.assertRaises(GachaError) as ctx:
+            self.cleanup.confirm(
+                preview["id"], plan_token=preview["plan_token"],
+                expected_candidate_count=preview["candidate_count"], confirm_permanent_delete=True,
+            )
+        self.assertEqual(ctx.exception.code, "BAD_REQUEST")
+        self.assertTrue(all(os.path.isfile(self.path_for(output)) for output in before))
         self.cleanup.confirm(
             preview["id"],
             plan_token=preview["plan_token"],
             expected_candidate_count=preview["candidate_count"],
             confirm_permanent_delete=True,
+            confirm_skipped_scope=True,
         )
         run = self.wait_cleanup(preview["id"])
         self.assertEqual(run["status"], "COMPLETED")
@@ -1024,6 +1040,7 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         )
         os.makedirs(os.path.dirname(cache), exist_ok=True)
         make_thumbnail(first_path, cache)
+        self.select(first)
         self.confirm_groups()
         preview = self.cleanup.preview(self.job["id"])
         # Shared key means neither candidate owns an orphan thumbnail.
@@ -1084,8 +1101,7 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
             conn.execute(
                 "UPDATE draws SET accepted_attempt_id=? WHERE id=?", (attempt_id, draw_id)
             )
-        for item in self.sources:
-            self.svc.confirm_source_review(item["id"], decision="SKIPPED")
+        self.confirm_groups()
         import tracemalloc
 
         tracemalloc.start()
@@ -1128,12 +1144,8 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
             metrics["worker_rss_kib"] = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
         except Exception:
             pass
-        metrics_path = os.path.join(
-            ROOT,
-            "test-artifacts",
-            "storage-cleanup-20261117",
-            "CLT25-scale-metrics.json",
-        )
+        metrics_path = os.path.join(os.environ.get("GACHA_TEST_EVIDENCE_DIR") or self.h.root,
+                                    "CLT25-scale-metrics.json")
         os.makedirs(os.path.dirname(metrics_path), exist_ok=True)
         with open(metrics_path, "w", encoding="utf-8") as handle:
             json.dump(metrics, handle, ensure_ascii=False, indent=2)

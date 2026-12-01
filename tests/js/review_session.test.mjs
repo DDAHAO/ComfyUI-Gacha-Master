@@ -88,6 +88,7 @@ class FakeReviewApi {
       pending_draws: 0,
     };
     this.positionCalls = [];
+    this.openCalls = [];
     this.decisionCalls = [];
     this.selectionCalls = [];
     this.sessionReads = 0;
@@ -122,8 +123,18 @@ class FakeReviewApi {
       : { mode: "NONE", source: null };
   }
 
-  async openReviewSession() {
-    if (!this.session) this.session = sessionFor(this.sources[0]);
+  async openReviewSession(jobId, body = {}) {
+    this.openCalls.push(body);
+    if (!this.session || body.restart) {
+      if (this.session) assert.equal(body.expected_version, this.session.version);
+      const target = this.sources.find((item) => item.id === body.start_source_id) || this.sources[0];
+      this.session = sessionFor(target, { version: (this.session?.version || 0) + 1 });
+      this.session.scope = body.scope || "pending";
+      if (body.start_output_id) {
+        this.session.current.output_id = body.start_output_id;
+        this.session.current.result_offset = this.outputs[target.id].findIndex((item) => item.id === body.start_output_id);
+      }
+    }
     return this.reviewSession();
   }
 
@@ -165,6 +176,7 @@ class FakeReviewApi {
         source_order: target?.source_order || 0,
         output_id: body.current_output_id || null,
         result_offset: offset,
+        result_view: body.result_view,
       },
       history,
     };
@@ -175,7 +187,7 @@ class FakeReviewApi {
     const selected = this.selectedBySource?.[sourceId] || 0;
     return {
       source: this.sources.find((item) => item.id === sourceId),
-      versions: { result_revision: 1, selection_version: selected, plan_version: 1 },
+      versions: { result_revision: 1, selection_version: selected, plan_version: 1, review_version: 0 },
       available: 2,
       selected,
       selected_output_ids: [],
@@ -190,10 +202,13 @@ class FakeReviewApi {
     this.decisionCalls.push({ body, key });
     if (this.decisionHandler) return this.decisionHandler(this, body);
     const target = this.sources.find((item) => item.id === body.source_id);
+    const next = this.sources.find((item) => item.source_order > target.source_order) || null;
     this.session = {
       ...this.session,
       version: this.session.version + 1,
       break_type: "AFTER_CONFIRMED",
+      current: sessionFor(next || target).current,
+      history: [...this.session.history, { source_id: target.id, source_order: target.source_order }],
       confirmed: {
         source_id: target.id,
         source_order: target.source_order,
@@ -204,7 +219,6 @@ class FakeReviewApi {
         confirmed_at: "2026-11-16T00:00:00Z",
       },
     };
-    const next = this.sources.find((item) => item.source_order > target.source_order) || null;
     this.summary = {
       ...this.summary,
       pending_sources: next ? this.summary.pending_sources - 1 : 0,
@@ -245,7 +259,9 @@ class FakeReviewApi {
   async selection(outputId, selected, expectedVersion) {
     this.selectionCalls.push({ outputId, selected, expectedVersion });
     await this.selectionGate;
-    return { output_id: outputId, selected, version: (expectedVersion || 0) + 1, idempotent: false };
+    const sourceId = this.sources.find((item) => this.outputs[item.id].some((out) => out.id === outputId)).id;
+    const group = await this.reviewSourceState(sourceId);
+    return { output_id: outputId, selected, version: (expectedVersion || 0) + 1, idempotent: false, group };
   }
 
   async viewed() { return { output_id: null }; }
@@ -318,7 +334,7 @@ async function openReady(api, options = {}) {
 }
 
 // ------------------------------------------------------------- tests
-test("opens a new durable session and saves the first preview position", async () => {
+test("saves a browsed position without coupling it to the initial group load", async () => {
   const sources = [source(1), source(2)];
   const outputs = { "src-1": outputsFor("src-1"), "src-2": outputsFor("src-2") };
   const api = new FakeReviewApi({ sources, outputs });
@@ -326,11 +342,13 @@ test("opens a new durable session and saves the first preview position", async (
   assert.equal(client.session.version, 1);
   assert.equal(client.source.id, "src-1");
   assert.equal(client.currentOutput.id, "src-1-out-1");
+  assert.equal(api.positionCalls.length, 0);
+  client.selectOutput("src-1-out-2");
   const flushed = await client.flushPosition();
   assert.equal(flushed, true);
   assert.equal(api.positionCalls.length, 1);
   assert.equal(api.positionCalls[0].current_source_id, "src-1");
-  assert.equal(api.positionCalls[0].current_output_id, "src-1-out-1");
+  assert.equal(api.positionCalls[0].current_output_id, "src-1-out-2");
   assert.equal(client.session.version, 2);
   client.close();
 });
@@ -346,10 +364,10 @@ test("opening from a thumbnail positions the session at that exact result", asyn
   assert.equal(client.source.id, "src-1");
   assert.equal(client.currentOutput.id, "src-1-out-3");
   assert.equal(client.currentIndex, 2);
-  const jump = api.positionCalls.at(-1);
-  assert.equal(jump.current_source_id, "src-1");
-  assert.equal(jump.current_output_id, "src-1-out-3");
-  assert.equal(Object.prototype.hasOwnProperty.call(jump, "result_offset"), false);
+  const jump = api.openCalls.at(-1);
+  assert.equal(jump.start_source_id, "src-1");
+  assert.equal(jump.start_output_id, "src-1-out-3");
+  assert.equal(api.positionCalls.length, 0);
   assert.equal(client.session.current.output_id, "src-1-out-3");
   assert.equal(client.session.current.result_offset, 2);
   client.close();
@@ -371,7 +389,7 @@ test("restores the saved result page offset and current output identity", async 
   client.close();
 });
 
-test("decide waits for an in-flight selection save and flushes the position first", async () => {
+test("decide waits for selection, then advances without a separate position write", async () => {
   const sources = [source(1), source(2)];
   const outputs = { "src-1": outputsFor("src-1"), "src-2": outputsFor("src-2") };
   const api = new FakeReviewApi({ sources, outputs });
@@ -380,6 +398,7 @@ test("decide waits for an in-flight selection save and flushes the position firs
   api.selectedBySource = { "src-1": 1 };
   const { client } = await openReady(api, { sources, outputs });
   client.toggleCurrent();
+  client.selectOutput("src-1-out-2");
   assert.equal(api.selectionCalls.length, 1);
   const pendingDecision = client.decide("SELECTED");
   await new Promise((resolve) => setTimeout(resolve, 10));
@@ -392,13 +411,12 @@ test("decide waits for an in-flight selection save and flushes the position firs
   assert.equal(decision.body.decision, "SELECTED");
   assert.equal(decision.body.expected_result_revision, 1);
   assert.equal(decision.body.expected_plan_version, 1);
-  assert.ok(decision.body.expected_session_version >= 2);
-  // The next group is opened in the same workspace and its position saved.
+  assert.equal(decision.body.expected_session_version, 1);
   assert.equal(client.source.id, "src-2");
   await client.flushPosition();
-  assert.equal(client.session.break_type, "IN_GROUP");
-  const versions = api.positionCalls.map((call) => call.expected_version);
-  assert.deepEqual(versions, [...versions].sort((a, b) => a - b));
+  assert.equal(client.session.break_type, "AFTER_CONFIRMED");
+  assert.equal(client.session.current.source_id, "src-2");
+  assert.equal(api.positionCalls.length, 0);
   client.close();
 });
 
@@ -426,13 +444,34 @@ test("a position conflict stops the decision and never reports saved", async () 
   api.selectedBySource = { "src-1": 1 };
   const { client } = await openReady(api, { sources, outputs });
   api.positionConflict = true;
+  client.selectOutput("src-1-out-2");
+  const position = client.flushPosition();
   const ok = await client.decide("SELECTED");
+  await position;
   assert.equal(ok, false);
   assert.equal(api.decisionCalls.length, 0);
   assert.equal(client.conflict.kind, "position");
   assert.notEqual(client.save.position, "saved");
   assert.equal(client.source.id, "src-1");
   client.close();
+});
+
+test("an uncertain decision leaves the group in place and retries exactly the same operation", async () => {
+  const sources = [source(1), source(2)];
+  const outputs = { "src-1": outputsFor("src-1"), "src-2": outputsFor("src-2") };
+  const api = new FakeReviewApi({ sources, outputs });
+  const { client } = await openReady(api, { sources, outputs });
+  api.decisionHandler = async () => { throw Object.assign(new Error("offline"), { status: 503 }); };
+  assert.equal(await client.decide("SKIPPED", "稍后重选"), false);
+  assert.equal(client.source.id, "src-1");
+  assert.equal(client.canRetryDecision, true);
+  client.selectOutput("src-1-out-2");
+  assert.equal(client.currentOutput.id, "src-1-out-1");
+  api.decisionHandler = null;
+  assert.equal(await client.retryDecision(), true);
+  assert.deepEqual(api.decisionCalls[0], api.decisionCalls[1]);
+  assert.equal(client.source.id, "src-2");
+  await client.close();
 });
 
 test("a failed next-group load only retries navigation, not the decision", async () => {

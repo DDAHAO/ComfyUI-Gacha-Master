@@ -94,8 +94,17 @@ class ExportManager:
         sources = self.repo.all_sources(job_id)
         preview_sources = []
         total_selected = 0
+        omitted = []
         for source in sources:
             selected = self._selected_outputs(job_id, source["id"])
+            group = self.repo.review_group(source["id"])
+            scope_reason = self._temporary_omission(group)
+            omitted_count = 0
+            if kind == ExportKind.QUICK and scope_reason:
+                omitted_count = len(selected)
+                omitted.append({"source_id": source["id"], "source_order": source["source_order"],
+                                "reason": scope_reason, "selected_count": omitted_count})
+                selected = []
             total_selected += len(selected)
             summary = self.repo.source_summary(source["id"])
             preview_sources.append(
@@ -105,6 +114,11 @@ class ExportManager:
                     "original_name": source["original_name"],
                     "selected_output_ids": [item["output_id"] for item in selected],
                     "selected_count": len(selected),
+                    "omitted_selected_count": omitted_count,
+                    "review_decision": group["review_decision"],
+                    "review_version": group["review_version"],
+                    "deferred": bool(group["deferred"]),
+                    "new_count": group["new_count"],
                     "available": summary.get("available", 0),
                     "pending": summary.get("pending", 0),
                     "failed": summary.get("failed", 0),
@@ -114,7 +128,8 @@ class ExportManager:
                 }
             )
         if kind == ExportKind.QUICK and total_selected == 0:
-            raise GachaError("EXPORT_REVIEW_REQUIRED", "尚未入选任何健康结果，不能创建临时导出。")
+            raise GachaError("EXPORT_REVIEW_REQUIRED", "当前范围没有可临时导出的健康入选结果。已跳过和暂不处理的组会留待以后。",
+                             details={"omitted_sources": omitted})
         export_id = draft_id or str(uuid.uuid4())
         existing = self.repo_export(export_id)
         if existing is not None:
@@ -129,6 +144,8 @@ class ExportManager:
             "snapshot": snapshot,
             "sources": preview_sources,
             "total_selected": total_selected,
+            "omitted_sources": omitted,
+            "new_outputs": sum(row["new_count"] for row in preview_sources),
             "created_at": utc_now(),
         }
         now = utc_now()
@@ -161,6 +178,14 @@ class ExportManager:
                 ),
             )
         return self.get_export(export_id)
+
+    @staticmethod
+    def _temporary_omission(group: Mapping[str, Any]) -> Optional[str]:
+        if group["deferred"]:
+            return "DEFERRED"
+        if group["review_decision"] == ReviewDecision.SKIPPED:
+            return "TEMPORARILY_SKIPPED"
+        return None
 
     def _validate_target(self, target_root: Optional[str]) -> str:
         if not target_root:
@@ -413,7 +438,8 @@ class ExportManager:
                     items.extend(current)
             else:
                 for source in sources:
-                    items.extend(self._selected_outputs(job["id"], source["id"]))
+                    if not self._temporary_omission(self.repo.review_group(source["id"])):
+                        items.extend(self._selected_outputs(job["id"], source["id"]))
             if not items and export["kind"] == ExportKind.FINAL:
                 if not confirm_zero:
                     raise GachaError(
@@ -459,67 +485,84 @@ class ExportManager:
                     details={"path": batch_dir},
                 )
             now = utc_now()
-            with self.db.tx() as conn:
-                # Re-check the shared boundary inside the freeze transaction:
-                # the earlier optimistic check is not proof against a cleanup
-                # that started in between.
-                self.repo.assert_maintenance_free(conn=conn)
-                conn.execute(
-                    """
-                    UPDATE exports SET status=?, layout=?, target_root=?, batch_dir=?, batch_name=?,
-                        frozen_plan_version=?, cutoff_event_id=?, cutoff_at=?, frozen_at=?,
-                        item_count=?, cutoff_summary_json=?, row_version=row_version+1, updated_at=?
-                    WHERE id=? AND status='DRAFT'
-                    """,
-                    (
-                        ExportStatus.COPYING if items else ExportStatus.COMPLETED,
-                        layout,
-                        target,
-                        batch_dir,
-                        batch_name,
-                        int(job["plan_version"]),
-                        int(self.repo.last_event_seq()),
-                        now,
-                        now,
-                        len(items),
-                        json_text(
-                            {
-                                "plan_version": job["plan_version"],
-                                "pending_draws": summary.get("pending", 0),
-                                "inflight_draws": summary.get("inflight", 0),
-                                "unknown_draws": summary.get("unknown", 0),
-                                "skipped_sources": skipped,
-                                "confirmed_cutoff": bool(confirm_cutoff),
-                                "confirmed_zero": bool(confirm_zero),
-                            }
-                        ),
-                        now,
-                        export_id,
-                    ),
-                )
-                for item in items:
-                    item_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"gacha-master/export/{export_id}/{item['output_id']}"))
+            try:
+                with self.db.tx() as conn:
+                    # Re-check the shared boundary inside the freeze transaction:
+                    # the earlier optimistic check is not proof against a cleanup
+                    # that started in between.
+                    self.repo.assert_maintenance_free(conn=conn)
+                    current_export = self._draft_export(export_id)
+                    current_job = self.repo.get_job(job["id"])
+                    if (not current_job or current_export["draft_version"] != export["draft_version"]):
+                        raise conflict("导出草稿已变化，请刷新后确认。")
+                    self._assert_versions_unchanged(
+                        export, current_job, self.repo.all_sources(job["id"]), reviews,
+                    )
                     conn.execute(
                         """
-                        INSERT INTO export_items(id, export_id, output_id, source_sha256, target_rel_path, status)
-                        VALUES (?,?,?,?,?,'PENDING')
+                        UPDATE exports SET status=?, layout=?, target_root=?, batch_dir=?, batch_name=?,
+                            frozen_plan_version=?, cutoff_event_id=?, cutoff_at=?, frozen_at=?,
+                            item_count=?, cutoff_summary_json=?, row_version=row_version+1, updated_at=?
+                        WHERE id=? AND status='DRAFT'
                         """,
-                        (item_id, export_id, item["output_id"], item["sha256"], item["target_rel_path"]),
+                        (
+                            ExportStatus.COPYING if items else ExportStatus.COMPLETED,
+                            layout,
+                            target,
+                            batch_dir,
+                            batch_name,
+                            int(job["plan_version"]),
+                            int(self.repo.last_event_seq()),
+                            now,
+                            now,
+                            len(items),
+                            json_text(
+                                {
+                                    "plan_version": job["plan_version"],
+                                    "pending_draws": summary.get("pending", 0),
+                                    "inflight_draws": summary.get("inflight", 0),
+                                    "unknown_draws": summary.get("unknown", 0),
+                                    "skipped_sources": skipped,
+                                    "omitted_sources": (export.get("preview") or {}).get("omitted_sources", []),
+                                    "new_outputs": (export.get("preview") or {}).get("new_outputs", 0),
+                                    "confirmed_cutoff": bool(confirm_cutoff),
+                                    "confirmed_zero": bool(confirm_zero),
+                                }
+                            ),
+                            now,
+                            export_id,
+                        ),
                     )
-                self.repo._event(
-                    conn,
-                    job_id=job["id"],
-                    entity_type="EXPORT",
-                    entity_id=export_id,
-                    action="EXPORT_FROZEN",
-                    actor="user",
-                    payload={
-                        "kind": export["kind"],
-                        "layout": layout,
-                        "item_count": len(items),
-                        "zero": len(items) == 0,
-                    },
-                )
+                    for item in items:
+                        item_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"gacha-master/export/{export_id}/{item['output_id']}"))
+                        conn.execute(
+                            """
+                            INSERT INTO export_items(id, export_id, output_id, source_sha256, target_rel_path, status)
+                            VALUES (?,?,?,?,?,'PENDING')
+                            """,
+                            (item_id, export_id, item["output_id"], item["sha256"], item["target_rel_path"]),
+                        )
+                    self.repo._event(
+                        conn,
+                        job_id=job["id"],
+                        entity_type="EXPORT",
+                        entity_id=export_id,
+                        action="EXPORT_FROZEN",
+                        actor="user",
+                        payload={
+                            "kind": export["kind"],
+                            "layout": layout,
+                            "item_count": len(items),
+                            "zero": len(items) == 0,
+                        },
+                    )
+            except Exception:
+                # The directory was created for this attempt and is still empty.
+                try:
+                    os.rmdir(batch_dir)
+                except OSError:
+                    pass
+                raise
             if items:
                 self.write_manifest(export_id)
             else:
@@ -543,10 +586,16 @@ class ExportManager:
                 preview_plan_version=snapshot.get("plan_version"),
             )
         preview_sources = {item["source_id"]: item for item in preview.get("sources", [])}
+        sources = tuple(sources)
+        if {source["id"] for source in sources} != set(preview_sources):
+            raise conflict("预览后的原图范围已变化，请刷新。")
         for source in sources:
             old = preview_sources.get(source["id"])
-            if old is None:
-                raise conflict("预览后原图清单发生变化，请刷新。", source_id=source["id"])
+            group = self.repo.review_group(source["id"])
+            version = old.get("review_version")
+            if ((version is not None and version != group["review_version"])
+                    or (version is None and export["kind"] == ExportKind.QUICK and self._temporary_omission(group))):
+                raise conflict("原图组的筛选状态已变化，请刷新导出预览。", source_id=source["id"])
             if int(old["result_revision"]) != int(source["result_revision"]) or int(old["selection_version"]) != int(
                 source["selection_version"]
             ):

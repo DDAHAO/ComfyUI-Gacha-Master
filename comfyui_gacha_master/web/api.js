@@ -121,11 +121,12 @@ export class ApiClient {
     return this.request(`/jobs/${jobId}/sources?` + new URLSearchParams({ after_order: afterOrder, limit }).toString(), { signal })
       .then((payload) => payload.data);
   }
-  outputs(sourceId, { cursor, includeUnhealthy = false, limit = 50, direction = "forward", offset, signal } = {}) {
+  outputs(sourceId, { cursor, includeUnhealthy = false, limit = 50, direction = "forward", offset, reviewView, signal } = {}) {
     const params = { limit, include_unhealthy: includeUnhealthy ? "1" : "0" };
     if (offset !== undefined && offset !== null) params.offset = String(offset);
     else if (cursor) params.cursor = JSON.stringify(cursor);
     if (direction && direction !== "forward") params.direction = direction;
+    if (reviewView) params.review_view = reviewView;
     return this.request(`/sources/${sourceId}/outputs?` + new URLSearchParams(params).toString(), { signal })
       .then((payload) => payload.data);
   }
@@ -139,10 +140,18 @@ export class ApiClient {
     const params = { scope, limit };
     if (afterOrder !== undefined && afterOrder !== null) params.after_order = String(afterOrder);
     if (beforeOrder !== undefined && beforeOrder !== null) params.before_order = String(beforeOrder);
-    return this.get(`/jobs/${jobId}/review-sources`, params);
+    return this.request(`/jobs/${jobId}/review-sources?` + new URLSearchParams(params), { signal }).then((payload) => payload.data);
   }
-  reviewSourceState(sourceId, { signal } = {}) {
-    return this.request(`/sources/${sourceId}/review-state`, { signal }).then((payload) => payload.data);
+  reviewSourceState(sourceId, { view, offset = 0, outputId, limit, signal } = {}) {
+    const params = new URLSearchParams();
+    if (view) {
+      params.set("view", view);
+      params.set("offset", offset);
+      if (outputId) params.set("output_id", outputId);
+      if (limit) params.set("limit", limit);
+    }
+    const suffix = params.size ? `?${params}` : "";
+    return this.request(`/sources/${sourceId}/review-state${suffix}`, { signal }).then((payload) => payload.data);
   }
   saveReviewPosition(sessionId, body, { signal } = {}) {
     return this.request(`/review-sessions/${sessionId}/position`, {
@@ -158,9 +167,10 @@ export class ApiClient {
   outputStates(sourceId, outputIds, { signal } = {}) {
     return this.post(`/sources/${sourceId}/outputs/state`, { output_ids: outputIds }, { signal });
   }
-  selection(outputId, selected, expectedVersion) {
+  selection(outputId, selected, expectedVersion, { reviewGroup = false } = {}) {
     const body = { selected };
     if (expectedVersion !== undefined && expectedVersion !== null) body.expected_version = expectedVersion;
+    if (reviewGroup) body.review_group = true;
     return this.put(`/outputs/${outputId}/selection`, body);
   }
   viewed(outputId, { signal } = {}) { return this.post(`/outputs/${outputId}/viewed`, {}, { signal }); }
@@ -193,7 +203,9 @@ export class ApiClient {
   restoreBackup(id) { return this.post(`/backups/${id}/restore`, {}); }
   storage() { return this.get("/storage"); }
   clearCache() { return this.post("/cache/clear", {}); }
-  cleanupPreview(jobId, key) { return this.post(`/jobs/${jobId}/cleanup/preview`, {}, { key }); }
+  cleanupPreview(jobId, key, scope) {
+    return this.post(`/jobs/${jobId}/cleanup/preview`, scope ? { scope } : {}, { key });
+  }
   cleanupDetail(cleanupId, { signal } = {}) {
     return this.request(`/storage-cleanups/${cleanupId}`, { signal }).then((payload) => payload.data);
   }

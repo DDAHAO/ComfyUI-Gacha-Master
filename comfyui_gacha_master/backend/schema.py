@@ -12,7 +12,7 @@ import hashlib
 import sqlite3
 from typing import Iterable
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -601,7 +601,89 @@ INSERT OR IGNORE INTO maintenance_state(singleton_id, holder, kind, cleanup_id, 
 VALUES (1, NULL, NULL, NULL, NULL, NULL, NULL, 0);
 """
 
-SCHEMA_SCRIPTS: dict[int, str] = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3, 4: SCHEMA_V4}
+SCHEMA_V5 = """
+ALTER TABLE draws ADD COLUMN review_revision INTEGER;
+
+-- A result revision advances once for each accepted DRAW. The event sequence
+-- records acceptance order even when priority execution changes DRAW order.
+WITH accepted AS (
+    SELECT d.id, d.source_id, d.succeeded_at, MAX(e.seq) AS event_seq,
+           COUNT(*) OVER (PARTITION BY d.source_id, d.succeeded_at) AS time_ties
+      FROM draws d LEFT JOIN events e ON e.entity_id=d.id AND e.action='DRAW_SUCCEEDED'
+       AND e.related_id=d.accepted_attempt_id AND e.job_id=d.job_id
+     WHERE d.status='SUCCEEDED' AND d.accepted_attempt_id IS NOT NULL
+     GROUP BY d.id
+), ranked AS (
+    SELECT a.id, s.result_revision,
+           COUNT(*) OVER (PARTITION BY a.source_id) AS total,
+           COUNT(a.event_seq) OVER (PARTITION BY a.source_id) AS events_found,
+           MIN(a.succeeded_at IS NOT NULL AND a.time_ties=1) OVER (PARTITION BY a.source_id) AS unique_times,
+           ROW_NUMBER() OVER (PARTITION BY a.source_id ORDER BY a.event_seq, a.id) AS event_rank,
+           ROW_NUMBER() OVER (PARTITION BY a.source_id ORDER BY a.succeeded_at, a.id) AS time_rank
+      FROM accepted a JOIN sources s ON s.id=a.source_id
+)
+UPDATE draws SET review_revision=(
+    SELECT CASE WHEN result_revision=total AND events_found=total THEN event_rank
+                WHEN result_revision=total AND unique_times THEN time_rank END
+      FROM ranked WHERE ranked.id=draws.id
+)
+WHERE status='SUCCEEDED' AND accepted_attempt_id IS NOT NULL;
+
+CREATE TABLE source_review_state (
+    source_id TEXT PRIMARY KEY REFERENCES sources(id),
+    review_id TEXT REFERENCES source_reviews(id),
+    seen_revision INTEGER CHECK (seen_revision>=0),
+    deferred INTEGER NOT NULL DEFAULT 0 CHECK (deferred IN (0,1)),
+    version INTEGER NOT NULL CHECK (version>=1)
+);
+
+INSERT INTO source_review_state(source_id, review_id, seen_revision, version)
+SELECT source_id, id, result_revision, 1
+  FROM (
+    SELECT r.*, ROW_NUMBER() OVER (
+        PARTITION BY source_id
+        ORDER BY confirmed_at DESC, selection_version DESC, result_revision DESC, plan_version DESC, rowid DESC
+    ) AS rank
+      FROM source_reviews r
+     WHERE r.result_revision>=0
+  )
+ WHERE rank=1;
+
+CREATE VIEW review_draw_status AS
+SELECT d.id, CASE
+    WHEN m.seen_revision IS NULL THEN b.kind='APPEND'
+    WHEN d.review_revision IS NOT NULL THEN d.review_revision>m.seen_revision
+    ELSE s.result_revision>m.seen_revision
+END AS is_new
+  FROM draws d JOIN sources s ON s.id=d.source_id JOIN blocks b ON b.id=d.block_id
+  LEFT JOIN source_review_state m ON m.source_id=s.id;
+
+ALTER TABLE review_session_actions RENAME TO review_session_actions_v4;
+ALTER TABLE review_sessions RENAME TO review_sessions_v4;
+""" + SCHEMA_V3.split("CREATE INDEX", 1)[0].replace(
+    "scope IN ('pending','all')", "scope IN ('pending','all','skipped','selected','new','empty','deferred')"
+).replace(
+    "decision TEXT NOT NULL CHECK (decision IN ('SELECTED','SKIPPED'))",
+    "decision TEXT NOT NULL CHECK (decision IN ('SELECTED','SKIPPED','ACK_NEW','DEFER','RESTORE','NEXT'))",
+) + """
+INSERT INTO review_sessions SELECT * FROM review_sessions_v4;
+INSERT INTO review_session_actions SELECT * FROM review_session_actions_v4;
+DROP TABLE review_session_actions_v4;
+DROP TABLE review_sessions_v4;
+CREATE INDEX idx_review_actions_session ON review_session_actions(session_id, created_at);
+CREATE INDEX idx_review_actions_hash ON review_session_actions(session_id, request_hash);
+
+ALTER TABLE review_sessions ADD COLUMN result_view TEXT
+    CHECK (result_view IN ('all','new','selected'));
+ALTER TABLE review_sessions ADD COLUMN round_selected INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE review_sessions ADD COLUMN round_skipped INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE review_sessions ADD COLUMN round_other INTEGER NOT NULL DEFAULT 0;
+
+ALTER TABLE cleanup_runs ADD COLUMN review_scope TEXT NOT NULL DEFAULT 'selected'
+    CHECK (review_scope IN ('selected','skipped'));
+"""
+
+SCHEMA_SCRIPTS: dict[int, str] = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3, 4: SCHEMA_V4, 5: SCHEMA_V5}
 
 
 def schema_checksum(version: int = 1) -> str:
@@ -668,6 +750,8 @@ def apply_migrations(conn: sqlite3.Connection, now: str) -> int:
             conn.execute("BEGIN IMMEDIATE")
             for statement in _sql_statements(SCHEMA_SCRIPTS[version]):
                 conn.execute(statement)
+            if version == 5 and conn.execute("PRAGMA foreign_key_check").fetchone():
+                raise sqlite3.IntegrityError("foreign key check failed after review migration")
             conn.execute(
                 "INSERT INTO schema_migrations(version, applied_at, checksum) VALUES (?, ?, ?)",
                 (version, now, schema_checksum(version)),

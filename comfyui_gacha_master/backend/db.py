@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import tempfile
 import threading
 from contextlib import contextmanager
 from typing import Any, Iterable, Iterator, Optional, Sequence
@@ -50,6 +51,8 @@ class Database:
             conn.execute("PRAGMA wal_autocheckpoint=1000")
             if int(conn.execute("PRAGMA foreign_keys").fetchone()[0]) != 1:
                 raise GachaError("DB_CORRUPT", "无法启用 SQLite 外键约束。")
+            if 0 < current_schema_version(conn) < SCHEMA_VERSION:
+                self._backup_before_migration(conn)
             apply_migrations(conn, utc_now())
             self.schema_version = current_schema_version(conn)
             conn.execute(f"PRAGMA user_version={int(self.schema_version)}")
@@ -112,6 +115,20 @@ class Database:
                 "数据库无法打开或已损坏，已保留原文件并停止调度。",
                 details={"path": self.path, "error": str(exc)},
             )
+
+    def _backup_before_migration(self, conn: sqlite3.Connection) -> None:
+        # Keep a standalone SQLite copy beside the live DB, including committed WAL pages.
+        fd, path = tempfile.mkstemp(prefix="pre-schema-", suffix=".sqlite3", dir=os.path.dirname(self.path))
+        os.close(fd)
+        try:
+            target = sqlite3.connect(path)
+            try:
+                conn.backup(target)
+            finally:
+                target.close()
+        except BaseException:
+            os.unlink(path)
+            raise
 
     # ------------------------------------------------------------- helpers
     def _require_conn(self) -> sqlite3.Connection:

@@ -14,6 +14,7 @@ import logging
 import os
 import tempfile
 import traceback
+from collections import OrderedDict
 from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import urlsplit
 
@@ -32,6 +33,10 @@ from .util import (
 )
 
 LOGGER = logging.getLogger("gacha.api")
+PREVIEW_EDGES = (640, 960, 1280)
+PREVIEW_MAX_ITEMS = 96
+PREVIEW_MAX_BYTES = 32 * 1024 * 1024
+PREVIEW_MAX_PENDING = 8
 
 
 def _json_error(exc: GachaError) -> web.Response:
@@ -119,8 +124,10 @@ class Api:
         ("post", "/sources/{source_id}/outputs/state", "output_states"),
         ("get", "/sources/{source_id}/outputs", "list_outputs"),
         ("get", "/sources/{source_id}/image", "source_image"),
+        ("get", "/sources/{source_id}/preview", "source_preview"),
         ("get", "/sources/{source_id}/thumbnail", "source_thumbnail"),
         ("get", "/outputs/{output_id}/image", "output_image"),
+        ("get", "/outputs/{output_id}/preview", "output_preview"),
         ("get", "/outputs/{output_id}/thumbnail", "output_thumbnail"),
         ("put", "/outputs/{output_id}/selection", "selection"),
         ("post", "/outputs/{output_id}/viewed", "viewed"),
@@ -161,6 +168,10 @@ class Api:
         self.engine_provider = engine_provider
         self.prefix = prefix.rstrip("/")
         self.copy_executor = copy_executor
+        self._preview_cache = OrderedDict()
+        self._preview_bytes = 0
+        self._preview_pending = {}
+        self._preview_workers = asyncio.Semaphore(2)
         self.handlers: dict[str, Any] = {}
         for method, path, name in self.ROUTE_SPECS:
             self.handlers[name] = self.route(path, method.upper())(getattr(self, name))
@@ -488,6 +499,9 @@ class Api:
             request.match_info["job_id"],
             scope=str(body.get("scope") or "pending"),
             start_source_id=body.get("start_source_id"),
+            start_output_id=body.get("start_output_id"),
+            restart=body.get("restart") is True,
+            expected_version=body.get("expected_version"),
         )
 
     async def review_sources(self, request: web.Request):
@@ -504,7 +518,11 @@ class Api:
 
     async def review_state(self, request: web.Request):
         return await self._run_sync(
-            self.service.review.source_state, request.match_info["source_id"]
+            self.service.review.source_state, request.match_info["source_id"],
+            view=request.query.get("view"),
+            offset=int(request.query.get("offset", "0")),
+            output_id=request.query.get("output_id"),
+            limit=int(request.query.get("limit", "50")),
         )
 
     async def review_position(self, request: web.Request):
@@ -609,6 +627,7 @@ class Api:
             cursor_out_no=out_no,
             direction=str(request.query.get("direction") or "forward"),
             offset=offset,
+            review_view=request.query.get("review_view", "all"),
         )
 
     async def output_states(self, request: web.Request):
@@ -635,6 +654,7 @@ class Api:
             request.match_info["output_id"],
             bool(body["selected"]),
             expected_version=body.get("expected_version"),
+            review_group=body.get("review_group") is True,
         )
 
     async def viewed(self, request: web.Request):
@@ -689,8 +709,18 @@ class Api:
         cache = os.path.join(self.service.paths.thumbnails_root, "sources", f"{source['id']}.jpg")
         return await self._serve_thumbnail(path, cache)
 
-    async def output_image(self, request: web.Request):
-        output = self.repo.get_output(request.match_info["output_id"])
+    async def source_preview(self, request: web.Request):
+        source = self.repo.get_source(request.match_info["source_id"])
+        if source is None:
+            raise GachaError("NOT_FOUND", "原图不存在。")
+        path = self._source_path(source)
+        info = os.stat(path)
+        return await self._serve_preview(
+            request, path, (source["id"], source["sha256"], info.st_mtime_ns, info.st_size), max_age=300,
+        )
+
+    def _retained_output(self, output_id):
+        output = self.repo.get_output(output_id)
         if output is None:
             raise GachaError("NOT_FOUND", "输出不存在。")
         self._assert_output_retained(output["id"])
@@ -702,6 +732,10 @@ class Api:
             if exc.code in ("OUTPUT_MISSING", "OUTPUT_CORRUPT"):
                 self.repo.update_output_health(output["id"], OutputHealth.MISSING, "结果文件在保存后丢失")
             raise
+        return output, path
+
+    async def output_image(self, request: web.Request):
+        _, path = self._retained_output(request.match_info["output_id"])
         return web.FileResponse(
             path,
             headers={
@@ -711,22 +745,55 @@ class Api:
         )
 
     async def output_thumbnail(self, request: web.Request):
-        output = self.repo.get_output(request.match_info["output_id"])
-        if output is None:
-            raise GachaError("NOT_FOUND", "输出不存在。")
-        self._assert_output_retained(output["id"])
-        if output["health"] in (OutputHealth.MISSING, OutputHealth.CORRUPT):
-            raise GachaError("OUTPUT_MISSING", "结果文件不可用。", output_id=output["id"])
-        try:
-            path = self._output_path(output)
-        except GachaError as exc:
-            if exc.code in ("OUTPUT_MISSING", "OUTPUT_CORRUPT"):
-                self.repo.update_output_health(output["id"], OutputHealth.MISSING, "结果文件在保存后丢失")
-            raise
+        output, path = self._retained_output(request.match_info["output_id"])
         cache = os.path.join(
             self.service.paths.thumbnails_root, "outputs", f"{output['sha256'][:32]}.jpg"
         )
         return await self._serve_thumbnail(path, cache)
+
+    async def output_preview(self, request: web.Request):
+        output, path = self._retained_output(request.match_info["output_id"])
+        response = await self._serve_preview(request, path, (output["sha256"],), max_age=3600)
+        self._assert_output_retained(output["id"])
+        return response
+
+    async def _serve_preview(self, request, path, identity, *, max_age):
+        edge = request.query.get("edge", "960")
+        if edge not in {str(value) for value in PREVIEW_EDGES}:
+            raise GachaError("BAD_REQUEST", "预览边长只能为 640、960 或 1280。")
+        key = (*identity, edge)
+        data = self._preview_cache.get(key)
+        if data is not None:
+            self._preview_cache.move_to_end(key)
+        else:
+            task = self._preview_pending.get(key)
+            if task is None:
+                if len(self._preview_pending) >= PREVIEW_MAX_PENDING:
+                    raise GachaError("SERVICE_NOT_READY", "预览生成繁忙，请重试。", retryable=True)
+                task = asyncio.create_task(self._encode_preview(path, key, int(edge)))
+                # A client can leave while a shared encode is still running.
+                task.add_done_callback(lambda finished: None if finished.cancelled() else finished.exception())
+                self._preview_pending[key] = task
+            data = await asyncio.shield(task)
+        return web.Response(
+            body=data, headers={"Content-Type": "image/jpeg", "Cache-Control": f"private, max-age={max_age}"},
+        )
+
+    async def _encode_preview(self, path, key, edge):
+        from .images import resized_jpeg
+
+        try:
+            async with self._preview_workers:
+                data = await self._run_sync(resized_jpeg, path, edge=edge)
+            if len(data) <= PREVIEW_MAX_BYTES:
+                self._preview_cache[key] = data
+                self._preview_bytes += len(data)
+                while len(self._preview_cache) > PREVIEW_MAX_ITEMS or self._preview_bytes > PREVIEW_MAX_BYTES:
+                    _, evicted = self._preview_cache.popitem(last=False)
+                    self._preview_bytes -= len(evicted)
+            return data
+        finally:
+            self._preview_pending.pop(key, None)
 
     def _assert_output_retained(self, output_id: str) -> None:
         retention = self.repo.get_retention(output_id)
@@ -907,12 +974,16 @@ class Api:
         cleanup = self._require_cleanup()
         job_id = request.match_info["job_id"]
         key = request.headers.get("Idempotency-Key")
+        body = await _read_json(request) if request.can_read_body else {}
+        if not isinstance(body, dict):
+            raise GachaError("BAD_REQUEST", "请求必须是 JSON 对象。")
+        scope = str(body.get("scope") or "selected")
 
         async def run():
-            return await self._run_sync(cleanup.preview, job_id)
+            return await self._run_sync(cleanup.preview, job_id, scope=scope)
 
         if key:
-            return await self._idempotent(f"cleanup_preview:{job_id}", key, {}, run)
+            return await self._idempotent(f"cleanup_preview:{job_id}", key, body, run)
         return await run()
 
     async def cleanup_detail(self, request: web.Request):
@@ -973,6 +1044,7 @@ class Api:
                 plan_token=plan_token,
                 expected_candidate_count=count,
                 confirm_permanent_delete=True,
+                confirm_skipped_scope=body.get("confirm_skipped_scope") is True,
             )
 
         if key:

@@ -1,10 +1,11 @@
 import { idempotencyKey } from "../api.js";
 import {
   badge, button, clear, confirmDialog, count, errorBox, fmtBytes, fmtTime, h,
-  labeled, modal, progressBar, statusBadge, RUN_INTENT, REVIEW_STATUS, frag,
+  labeled, modal, progressBar, statusBadge, RUN_INTENT, frag,
 } from "../dom.js";
 import { openCompare } from "./compare.js";
 import { openReviewWorkspace } from "./review.js";
+import { createReviewFilters, REVIEW_FILTERS, reviewLabel } from "../review_filters.js";
 import { openRecovery } from "./recovery.js";
 import { openExportWizard } from "./export.js";
 import { SelectionController } from "../selection_controller.js";
@@ -48,6 +49,9 @@ export function mountDetail(container, ctx, jobId) {
   let activePager = null;
   let reviewEntry = null;
   let reviewEntryError = null;
+  let reviewWorkspace = null;
+  let reviewEntrySignature = "";
+  let reviewSyncTimer = null;
   let planReadyNotified = false;
   let lastJobStatus = null;
   const pagers = new Map();          // sourceId -> ResultPager (bounded by MAX_RESULT_PAGERS)
@@ -81,8 +85,14 @@ export function mountDetail(container, ctx, jobId) {
   const sourcesArea = h("div", { class: "gm-source-rows", "aria-busy": "true" });
   const exportsArea = h("div", { class: "gm-export-history" });
   const reviewEntryArea = h("div", { class: "gm-review-entry" });
+  const reviewFilters = createReviewFilters("按筛选状态查看原图", async (scope) => {
+    if (scope === sourceWindow.scope) return;
+    collapseResults();
+    await sourceWindow.setScope(scope);
+    renderSourcesPage();
+  });
   const cleanupArea = h("div", { class: "gm-cleanup-body" });
-  const cleanupButton = button("清理未入选结果", () => openCleanupPreview(), { kind: "muted" });
+  const cleanupButton = button("清理未入选结果", () => chooseCleanupScope(), { kind: "muted" });
   const cleanupRefresh = button("刷新清理记录", () => loadCleanups(), { kind: "muted" });
   const exportToggle = h("button", { class: "gm-btn muted", type: "button", onclick: () => loadExports() }, "刷新导出记录");
 
@@ -110,8 +120,7 @@ export function mountDetail(container, ctx, jobId) {
         h("div", { class: "gm-inline-actions" }, cleanupRefresh, cleanupButton),
       ),
       h("p", { class: "gm-help" },
-        "“清理未入选结果”只删除已确认筛选组内、未入选且未被导出的完整结果图片。"
-        + "原图、入选图片、导出成品、数据库备份和任务记录不会删除；删除后无法通过数据库备份找回图片。"),
+        "默认清理已选定组中确认范围内的未入选结果。已跳过、暂不处理和仍有新增待看的组默认受保护。"),
       cleanupArea,
     ),
     h("section", { class: "gm-card" },
@@ -128,6 +137,7 @@ export function mountDetail(container, ctx, jobId) {
           ),
         ),
       ),
+      reviewFilters.element,
       sourcesBanner,
       sourcesPager,
       sourcesArea,
@@ -142,8 +152,10 @@ export function mountDetail(container, ctx, jobId) {
     api: ctx.api,
     jobId,
     pageSize: SOURCE_PAGE_SIZE,
+    scope: "all",
     onEvent: (event) => {
       if (destroyed) return;
+      reviewFilters.update(sourceWindow.summary || reviewEntry?.summary, sourceWindow.scope);
       if (event.type === "state") {
         sourcesError = null;
         // Paging through the source window is not the initial page load; the
@@ -152,6 +164,7 @@ export function mountDetail(container, ctx, jobId) {
         sourcesArea.setAttribute("aria-busy", sourceWindow.loading ? "true" : "false");
         renderSourcesBanner();
         renderSources();
+        renderReviewEntry();
       } else if (event.type === "error") {
         sourcesError = sourceWindow.error;
         sourcesArea.setAttribute("aria-busy", "false");
@@ -159,6 +172,7 @@ export function mountDetail(container, ctx, jobId) {
       } else if (event.type === "loading") {
         sourcesArea.setAttribute("aria-busy", "true");
         renderSourcesBanner();
+        if (!sourceWindow.items.length) renderSources();
       }
     },
   });
@@ -375,7 +389,7 @@ export function mountDetail(container, ctx, jobId) {
       return;
     }
     sourcesBanner.appendChild(h("div", { class: "gm-sources-counts" },
-      h("span", null, `本页 ${count(sourceWindow.items.length)} 行`),
+      h("span", null, `当前范围 ${count(sourceWindow.filteredSources)} 组 · 本页 ${count(sourceWindow.items.length)} 组`),
       h("span", null, `有效原图 ${count(sourceWindow.activeSources)} / ${count(sourceWindow.totalSources)}`),
       sourceWindow.removedSources ? h("span", { class: "gm-help" }, `逻辑移除 ${count(sourceWindow.removedSources)}（编号保留）`) : null,
     ));
@@ -626,9 +640,12 @@ export function mountDetail(container, ctx, jobId) {
     if (!sourceWindow.items.length) {
       clear(sourcesArea);
       for (const id of [...rowRefs.keys()]) removeSourceRow(id);
-      sourcesArea.appendChild(h("p", { class: "gm-help" }, "没有可显示的原图（可能已全部逻辑移除）。"));
+      sourcesArea.appendChild(h("p", { class: "gm-help gm-source-empty" },
+        sourceWindow.loading ? "正在读取当前范围…" : "当前范围没有可显示的原图。"));
+      renderSourcePager();
       return;
     }
+    sourcesArea.querySelector(".gm-source-empty")?.remove();
     const live = new Set(sourceWindow.items.map((source) => source.id));
     for (const [id, row] of rowRefs) {
       if (live.has(id)) continue;
@@ -679,9 +696,7 @@ export function mountDetail(container, ctx, jobId) {
   }
 
   function reviewBadge(source) {
-    const review = source.review || {};
-    const label = REVIEW_STATUS[review.status] || review.status || "未审核";
-    const kind = review.status === "reviewed" ? "ok" : review.status === "selected_pending_review" ? "warn" : "muted";
+    const { label, kind } = reviewLabel(source);
     return badge(label, kind);
   }
 
@@ -705,8 +720,7 @@ export function mountDetail(container, ctx, jobId) {
       }),
       button("筛选本组", () => openReviewAt(source), {
         kind: "muted",
-        disabled: Number(summary.available || 0) === 0,
-        title: Number(summary.available || 0) === 0 ? "本组暂无可用结果" : "从本组开始连续筛选",
+        title: "从本组开始按当前范围连续筛选",
       }),
       button("追加抽卡", () => openAppend(source), { kind: "muted" }),
       summary.succeeded === 0 && summary.pending === summary.planned
@@ -779,10 +793,10 @@ export function mountDetail(container, ctx, jobId) {
 
   // -------------------------------------------------------- review entry
   function renderReviewEntry() {
-    clear(reviewEntryArea);
     const session = reviewEntry?.session || null;
     const resume = reviewEntry?.resume || null;
     const summary = reviewEntry?.summary || {};
+    reviewFilters.update(sourceWindow.summary || reviewEntry?.summary, sourceWindow.scope);
     // The server resume decision is authoritative.  A session row can carry an
     // older finished_at value from a previous build; a NEXT_PENDING/IN_GROUP
     // resume still means "继续筛选".
@@ -792,6 +806,11 @@ export function mountDetail(container, ctx, jobId) {
     const label = resumable
       ? `继续筛选${resume?.source ? ` · SRC-${String(resume.source.source_order).padStart(4, "0")}` : ""}`
       : "连续筛选";
+    const signature = [label, session?.scope, session?.updated_at, summary.pending_sources,
+      sourceWindow.scope, Boolean(sourceWindow.filteredSources), Boolean(reviewEntryError)].join("|");
+    if (signature === reviewEntrySignature) return;
+    reviewEntrySignature = signature;
+    clear(reviewEntryArea);
     const entry = button(label, () => openContinuousReview(null), {
       kind: resumable ? "primary" : "muted",
       title: resumable
@@ -800,14 +819,22 @@ export function mountDetail(container, ctx, jobId) {
     });
     entry.dataset.gmReviewEntry = "1";
     reviewEntryArea.appendChild(entry);
+    if (sourceWindow.scope !== "all") {
+      const scope = sourceWindow.scope;
+      reviewEntryArea.appendChild(button(`筛选本列表 · ${REVIEW_FILTERS[scope][0]}`,
+        () => openContinuousReview(null, null, scope), {
+          kind: "muted", disabled: !sourceWindow.filteredSources,
+        }));
+    }
     if (reviewEntryError) {
       reviewEntryArea.appendChild(h("span", { class: "gm-inline-error" }, "筛选进度读取失败"));
       return;
     }
     if (resumable) {
-      reviewEntryArea.appendChild(h("span", { class: "gm-help" }, `待处理 ${count(summary.pending_sources)} 组 · 已保存 ${fmtTime(session.updated_at)}`));
+      reviewEntryArea.appendChild(h("span", { class: "gm-help" },
+        `${REVIEW_FILTERS[session.scope]?.[0] || "未选定"} · 已保存 ${fmtTime(session.updated_at)}`));
     } else if (session) {
-      reviewEntryArea.appendChild(h("span", { class: "gm-help" }, "本轮已完成；可重新检查待复筛组"));
+      reviewEntryArea.appendChild(h("span", { class: "gm-help" }, `上轮已结束 · 未选定 ${count(summary.pending_sources)} 组`));
     }
   }
 
@@ -824,24 +851,28 @@ export function mountDetail(container, ctx, jobId) {
     renderReviewEntry();
   }
 
-  function openContinuousReview(startSourceId = null, startOutputId = null) {
-    if (!job) return;
-    openReviewWorkspace(ctx, job, {
+  function openContinuousReview(startSourceId = null, startOutputId = null, scope = null) {
+    if (!job || reviewWorkspace) return;
+    reviewWorkspace = openReviewWorkspace(ctx, job, {
       startSourceId,
       startOutputId,
+      scope,
       selection,
+      onAppend: (source) => openAppend(source),
       onExport: () => openExport(),
       onClose: async () => {
-        await loadJob();
-        await loadSources(true);
-        await loadReviewEntry();
+        clearTimeout(reviewSyncTimer);
+        reviewSyncTimer = null;
+        reviewWorkspace = null;
+        if (destroyed) return;
+        await Promise.all([loadJob(), loadSources(true), loadReviewEntry()]);
         await syncSelectionStates();
       },
     });
   }
 
   function openReviewAt(source) {
-    openContinuousReview(source.id);
+    openContinuousReview(source.id, null, sourceWindow.scope);
   }
 
   function openReviewAtOutput(output) {
@@ -850,7 +881,7 @@ export function mountDetail(container, ctx, jobId) {
       ctx.notify("当前结果不在已加载页内，请重新展开本行结果。", "warn");
       return;
     }
-    openContinuousReview(sourceId, output.id);
+    openContinuousReview(sourceId, output.id, sourceWindow.scope);
   }
 
   // ------------------------------------------------------------- results
@@ -1466,6 +1497,7 @@ export function mountDetail(container, ctx, jobId) {
         dialog.close("saved");
         await loadJob();
         await loadSources(true);
+        reviewWorkspace?.getClient().sync();
         if (result.still_paused) {
           ctx.notify("追加只增加计划；任务仍保持暂停，需要显式开始。", "info");
         }
@@ -1513,6 +1545,30 @@ export function mountDetail(container, ctx, jobId) {
   }
 
   // ------------------------------------------------------- storage cleanup
+  const cleanupExclusions = {
+    skipped_protected: "已跳过组受保护", deferred: "暂不处理组受保护",
+    new_pending: "本组仍有新增待看", outside_scope: "其他筛选状态",
+    unconfirmed: "尚未确认", abnormal: "异常输出", purged: "已经清理",
+    cleaning: "正在清理", file_missing: "文件缺失", file_changed: "文件已变化",
+    not_regular: "非常规文件", removed_source: "原图已移除", unaccepted: "未接受的输出",
+  };
+
+  function chooseCleanupScope() {
+    const dialog = modal({ title: "选择清理范围" });
+    dialog.body.append(
+      h("p", { class: "gm-help" }, "已选定组只清理已处理范围内的未入选结果。已跳过组的结果可留待重选，也可以单独预览清理。"),
+    );
+    function preview(scope) {
+      dialog.close("preview");
+      openCleanupPreview(scope);
+    }
+    dialog.footer.append(
+      button("取消", () => dialog.close("cancel"), { kind: "muted" }),
+      button("仅已跳过组", () => preview("skipped"), { kind: "muted" }),
+      button("已选定组（默认）", () => preview("selected"), { kind: "primary" }),
+    );
+  }
+
   function cleanupStatusLabel(status) {
     return {
       PREVIEW: "预览（未删除）",
@@ -1673,13 +1729,13 @@ export function mountDetail(container, ctx, jobId) {
     );
   }
 
-  async function openCleanupPreview() {
+  async function openCleanupPreview(scope) {
     if (cleanupBusy) return;
     cleanupBusy = true;
     cleanupButton.disabled = true;
     let preview;
     try {
-      preview = await ctx.api.cleanupPreview(jobId, idempotencyKey());
+      preview = await ctx.api.cleanupPreview(jobId, idempotencyKey(), scope);
     } catch (error) {
       cleanupBusy = false;
       cleanupButton.disabled = false;
@@ -1688,8 +1744,10 @@ export function mountDetail(container, ctx, jobId) {
     }
     cleanupBusy = false;
     cleanupButton.disabled = false;
+    const skippedScope = preview.review_scope === "skipped";
+    const scopeText = skippedScope ? "已跳过组" : "已选定组";
     const dialog = modal({
-      title: "预览：清理未入选结果",
+      title: `清理预览 · ${scopeText}`,
       wide: true,
       description: "清理范围预览；此时不会删除任何文件。",
     });
@@ -1703,7 +1761,7 @@ export function mountDetail(container, ctx, jobId) {
         h("ul", { class: "gm-warning-list" },
           ...Object.entries(preview.excluded || {})
             .filter(([, value]) => Number(value) > 0)
-            .map(([key, value]) => h("li", null, `${key}: ${value}`))),
+            .map(([key, value]) => h("li", null, `${cleanupExclusions[key] || key} · ${value} 张`))),
         h("p", { class: "gm-help" }, preview.overlap_note || ""),
       ));
       footer.appendChild(button("关闭", () => dialog.close("cancel"), { kind: "muted" }));
@@ -1711,11 +1769,11 @@ export function mountDetail(container, ctx, jobId) {
     }
     body.append(frag(
       h("p", { class: "gm-cleanup-warning" },
-        `将永久删除本任务中已完成筛选且未入选的 ${preview.candidate_count} 张结果，`
+        `将永久删除${scopeText}中未入选的 ${preview.candidate_count} 张结果，`
         + `预计减少 ${fmtBytes(preview.estimated_bytes)} 的文件占用（另含孤立缩略图 ${fmtBytes(preview.estimated_thumbnail_bytes)}）。`
         + "入选图片、原图、导出成品和任务记录会保留。删除后无法通过数据库备份找回图片。"),
-      preview.all_skipped
-        ? h("p", { class: "gm-notice bad" }, "全部原图组都被明确跳过：本任务将不再保留这些生成图片。")
+      skippedScope
+        ? h("p", { class: "gm-notice bad" }, "此范围包含已跳过组中未入选的新增结果。删除后，这些结果将无法用于重选。")
         : null,
       h("div", { class: "gm-summary-grid" },
         h("div", { class: "gm-stat-card" }, h("span", null, "候选"), h("strong", null, preview.candidate_count)),
@@ -1730,7 +1788,7 @@ export function mountDetail(container, ctx, jobId) {
           h("ul", { class: "gm-warning-list" },
             ...Object.entries(preview.excluded)
               .filter(([, value]) => Number(value) > 0)
-              .map(([key, value]) => h("li", null, `${key}: ${value}`))))
+              .map(([key, value]) => h("li", null, `${cleanupExclusions[key] || key} · ${value} 张`))))
         : null,
     ));
     const list = h("div", { class: "gm-cleanup-items" });
@@ -1750,9 +1808,9 @@ export function mountDetail(container, ctx, jobId) {
       button("取消", () => dialog.close("cancel"), { kind: "muted" }),
       button(`永久清理 ${preview.candidate_count} 张结果`, async () => {
         const ok = await confirmDialog(
-          `将永久删除 ${preview.candidate_count} 张未入选结果，预计释放 ${fmtBytes(preview.estimated_bytes)}。`
+          `将永久删除${scopeText}中的 ${preview.candidate_count} 张未入选结果，预计释放 ${fmtBytes(preview.estimated_bytes)}。`
           + "删除后无法撤销，也无法通过数据库备份找回图片。继续？",
-          { title: "确认永久清理", danger: true, confirmLabel: "永久删除" },
+          { title: `确认清理${scopeText}`, danger: true, confirmLabel: skippedScope ? "永久删除已跳过组的候选结果" : "永久删除" },
         );
         if (!ok) return;
         dialog.close("confirmed");
@@ -1788,6 +1846,7 @@ export function mountDetail(container, ctx, jobId) {
           plan_token: preview.plan_token,
           expected_candidate_count: preview.candidate_count,
           confirm_permanent_delete: true,
+          ...(preview.review_scope === "skipped" ? { confirm_skipped_scope: true } : {}),
         },
         idempotencyKey(),
       );
@@ -1819,6 +1878,10 @@ export function mountDetail(container, ctx, jobId) {
     if (destroyed || tickRunning) return;
     tickRunning = true;
     try {
+      if (reviewWorkspace) {
+        await reviewWorkspace.getClient().sync();
+        return;
+      }
       await loadJob();
       tickCount += 1;
       if (tickCount % 3 === 0) await sourceWindow.refresh();
@@ -1833,6 +1896,7 @@ export function mountDetail(container, ctx, jobId) {
   function scheduleSourcesRefresh() {
     clearTimeout(refreshTimer);
     refreshTimer = setTimeout(async () => {
+      if (reviewWorkspace || destroyed) return;
       await loadJob();
       await sourceWindow.refresh();
       await syncSelectionStates();
@@ -1858,6 +1922,8 @@ export function mountDetail(container, ctx, jobId) {
       clearTimeout(pollTimer);
       clearTimeout(refreshTimer);
       clearTimeout(cleanupPoll);
+      clearTimeout(reviewSyncTimer);
+      reviewWorkspace?.close();
       jobsAbort?.abort();
       sourcesAbort?.abort();
       for (const observer of observers.values()) observer.disconnect();
@@ -1876,6 +1942,19 @@ export function mountDetail(container, ctx, jobId) {
     refresh() { refreshAll(); },
     onEvents(events) {
       if (!events?.length) return;
+      if (reviewWorkspace) {
+        const relevant = events.some((event) => (
+          event.job_id === jobId && ["DRAW_SUCCEEDED", "REVIEW_GROUP_CONFIRMED", "REVIEW_GROUP_ACTION", "REVIEW_SESSION_STARTED",
+            "REVIEW_BACK", "BLOCK_APPENDED", "SOURCE_REMOVED"].includes(event.action)
+        ) || ["SELECTION_SET", "OUT_HEALTH"].includes(event.action));
+        if (relevant && !reviewSyncTimer) {
+          reviewSyncTimer = setTimeout(() => {
+            reviewSyncTimer = null;
+            reviewWorkspace?.getClient().sync();
+          }, 160);
+        }
+        return;
+      }
       if (events.some((event) => event.job_id === jobId || ["JOB", "ATTEMPT", "DRAW", "BLOCK"].includes(event.entity_type))) loadJob();
       if (events.some((event) => ["SELECTION", "OUT", "SRC", "JOB", "BLOCK"].includes(event.entity_type))) scheduleSourcesRefresh();
       if (events.some((event) => event.entity_type === "EXPORT")) loadExports();
@@ -1884,7 +1963,7 @@ export function mountDetail(container, ctx, jobId) {
         loadJob();
       }
     },
-    onGap() { refreshAll(); },
-    onReconnect() { refreshAll(); },
+    onGap() { if (reviewWorkspace) reviewWorkspace.getClient().sync(); else refreshAll(); },
+    onReconnect() { if (reviewWorkspace) reviewWorkspace.getClient().sync(); else refreshAll(); },
   };
 }

@@ -76,6 +76,40 @@ class ExportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(item["output_id"], item["target_rel_path"]) for item in after["items"]], before)
         self.assertEqual(after["item_count"], len(before))
 
+    async def test_quick_export_omits_paused_groups_without_clearing_choices(self):
+        h = await self.harness()
+        service = h.runtime.service
+        exports = h.runtime.exports
+        job, sources = await self.completed_job(h, sources=("keep.png", "skip.png", "defer.png"))
+        chosen = [self.select_first(h, source)[1]["id"] for source in sources]
+        old = exports.preview(job["id"], kind="QUICK", target_root=h.export_root)
+        service.confirm_source_review(sources[1]["id"], decision="SKIPPED")
+        session = service.review.open_session(job["id"], scope="all", start_source_id=sources[2]["id"])["session"]
+        versions = service.review.source_state(sources[2]["id"])["versions"]
+        service.review.decide_from_body(session["id"], {
+            "source_id": sources[2]["id"], "decision": "DEFER", "expected_session_version": session["version"],
+            **{f"expected_{key}": value for key, value in versions.items()},
+        }, "defer-before-export")
+        with self.assertRaises(GachaError) as ctx:
+            exports.confirm(old["id"], expected_draft_version=old["draft_version"], confirm_cutoff=True)
+        self.assertEqual(ctx.exception.code, "VERSION_CONFLICT")
+        draft = exports.preview(job["id"], kind="QUICK", target_root=h.export_root)
+        self.assertEqual(draft["preview"]["total_selected"], 1)
+        self.assertEqual([item["reason"] for item in draft["preview"]["omitted_sources"]],
+                         ["TEMPORARILY_SKIPPED", "DEFERRED"])
+        frozen = exports.confirm(draft["id"], expected_draft_version=draft["draft_version"], confirm_cutoff=True)
+        self.assertEqual([item["output_id"] for item in frozen["items"]], chosen[:1])
+        self.assertEqual(len(frozen["cutoff_summary"]["omitted_sources"]), 2)
+        self.assertTrue(all(service.repo.get_selection(output_id)["selected"] for output_id in chosen))
+        final = exports.preview(job["id"], kind="FINAL", target_root=h.export_root)
+        # Formal export omissions are recorded on the export and never alter review.
+        for index, source in enumerate(sources):
+            final = exports.put_review(final["id"], source["id"], decision="SELECTED" if index == 0 else "SKIPPED")
+        exported = exports.confirm(final["id"], expected_draft_version=final["draft_version"], confirm_cutoff=True)
+        self.assertEqual(len(exported["cutoff_summary"]["skipped_sources"]), 2)
+        self.assertEqual(service.review.source_state(sources[1]["id"])["review"]["decision"], "SKIPPED")
+        self.assertTrue(service.review.source_state(sources[2]["id"])["review"]["deferred"])
+
     async def test_final_review_required_and_skip(self):
         h = await self.harness()
         job, sources = await self.completed_job(h)

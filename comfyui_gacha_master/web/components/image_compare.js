@@ -120,8 +120,6 @@ export function createImageCompare({
     generation += 1;
     const token = generation;
     setStatus("loading", "正在读取两张图片…");
-    sourceImg.removeAttribute("src");
-    resultImg.removeAttribute("src");
     sourceImg.src = withRetry(source, retryCount);
     resultImg.src = withRetry(result, retryCount);
     const pending = new Set(["source", "result"]);
@@ -148,10 +146,8 @@ export function createImageCompare({
       element.dataset.sourceSize = `${sw}x${sh}`;
       element.dataset.resultSize = `${rw}x${rh}`;
     }
-    sourceImg.addEventListener("load", () => settle("source", true), { once: true });
-    resultImg.addEventListener("load", () => settle("result", true), { once: true });
-    sourceImg.addEventListener("error", () => settle("source", false), { once: true });
-    resultImg.addEventListener("error", () => settle("result", false), { once: true });
+    sourceImg.decode().then(() => settle("source", true), () => settle("source", false));
+    resultImg.decode().then(() => settle("result", true), () => settle("result", false));
   }
 
   // ------------------------------------------------------------- pointer

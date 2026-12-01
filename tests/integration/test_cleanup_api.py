@@ -102,9 +102,10 @@ class CleanupApiTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(response.status, 200, payload)
 
-    async def preview(self):
+    async def preview(self, scope=None):
         response, payload = await self.post(
-            f"/jobs/{self.job['id']}/cleanup/preview", {}, headers={"Idempotency-Key": f"preview-{time.time()}"}
+            f"/jobs/{self.job['id']}/cleanup/preview", {"scope": scope} if scope else {},
+            headers={"Idempotency-Key": f"preview-{time.time()}"},
         )
         return response, payload
 
@@ -128,10 +129,13 @@ class CleanupApiTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(response.status, 200)
         await self.confirm_groups()
-        response, blocked = await self.preview()
-        # A selected group with no export still allows cleanup of unselected OUTs.
-        self.assertEqual(response.status, 200, blocked)
-        preview = blocked["data"]
+        response, protected = await self.preview()
+        self.assertEqual(response.status, 200, protected)
+        self.assertEqual(protected["data"]["candidate_count"], 0)
+        self.assertEqual(protected["data"]["excluded"]["skipped_protected"], 5)
+        response, payload = await self.preview("skipped")
+        self.assertEqual(response.status, 200, payload)
+        preview = payload["data"]
         self.assertEqual(preview["candidate_count"], 5)
         self.assertEqual(preview["protected_selected_count"], 1)
         self.assertIn("plan_token", preview)
@@ -145,7 +149,12 @@ class CleanupApiTests(unittest.IsolatedAsyncioTestCase):
             "plan_token": preview["plan_token"],
             "expected_candidate_count": preview["candidate_count"],
             "confirm_permanent_delete": True,
+            "confirm_skipped_scope": True,
         }
+        response, _ = await self.post(
+            f"/storage-cleanups/{preview['id']}/confirm", {**body, "confirm_skipped_scope": False},
+        )
+        self.assertEqual(response.status, 400)
         response, started = await self.post(
             f"/storage-cleanups/{preview['id']}/confirm",
             body,

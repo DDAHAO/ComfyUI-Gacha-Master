@@ -51,12 +51,12 @@ export class SelectionController {
     return this.pending.get(outputId)?.target ?? null;
   }
 
-  async toggle(output) {
+  async toggle(output, options) {
     if (!output) return null;
-    return this.set(output, !output.selected);
+    return this.set(output, !output.selected, options);
   }
 
-  async set(output, target) {
+  async set(output, target, options) {
     if (!output || this.destroyed) return null;
     if (output.health && output.health !== "VERIFIED") {
       this.notify?.("异常输出不能入选；请保留其证据身份。", "warn");
@@ -74,7 +74,7 @@ export class SelectionController {
 
     pending.promise = (async () => {
       try {
-        const result = await this.api.selection(output.id, next, output.selection_version);
+        const result = await this.api.selection(output.id, next, output.selection_version, options);
         if (this.destroyed) return null;
         // Apply by the OUT identity captured above, never by list position.
         output.selected = Boolean(result.selected);

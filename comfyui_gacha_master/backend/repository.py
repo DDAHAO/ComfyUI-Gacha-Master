@@ -41,6 +41,21 @@ RETENTION_AVAILABLE = (
     "WHERE ret.output_id=o.id AND ret.state IN ('CLEANING','PURGED'))"
 )
 RETENTION_STATE_SQL = "COALESCE(ret.state,'RETAINED')"
+REVIEW_SCOPES = {
+    "all": "1",
+    "pending": "NOT deferred AND review_decision IS NOT 'SELECTED' AND (available_count>0 OR review_decision='SKIPPED')",
+    "skipped": "NOT deferred AND review_decision='SKIPPED'",
+    "selected": "NOT deferred AND review_decision='SELECTED'",
+    "new": "NOT deferred AND new_count>0",
+    "empty": "NOT deferred AND available_count=0",
+    "deferred": "deferred",
+}
+NEW_RESULT_SQL = "EXISTS (SELECT 1 FROM review_draw_status n WHERE n.id=d.id AND n.is_new)"
+REVIEW_OUTPUT_VIEWS = {
+    "all": "1",
+    "new": NEW_RESULT_SQL,
+    "selected": "EXISTS (SELECT 1 FROM selections sel WHERE sel.output_id=o.id AND sel.selected=1)",
+}
 
 
 class Repository:
@@ -161,6 +176,7 @@ class Repository:
             ("seed_allocations", "job_id=?"),
             ("draws", "job_id=?"),
             ("blocks", "job_id=?"),
+            ("source_review_state", f"source_id IN ({sources})"),
             ("source_reviews", f"source_id IN ({sources})"),
             ("sources", "job_id=?"),
             ("creation_progress", "job_id=?"),
@@ -929,10 +945,12 @@ class Repository:
                 "remote_state = 'history_success', error_code = NULL, error_message = NULL WHERE id = ?",
                 (AttemptStatus.SUCCEEDED, now, now, attempt_id),
             )
+            result_revision = self.bump_source_result_revision(conn, draw["source_id"])
             conn.execute(
                 "UPDATE draws SET status = ?, accepted_attempt_id = ?, succeeded_at = ?, updated_at = ?, "
-                "failure_code = NULL, failure_message = NULL, row_version = row_version + 1 WHERE id = ?",
-                (DrawStatus.SUCCEEDED, attempt_id, now, now, draw["id"]),
+                "review_revision=?, failure_code = NULL, failure_message = NULL, row_version = row_version + 1 "
+                "WHERE id = ?",
+                (DrawStatus.SUCCEEDED, attempt_id, now, now, result_revision, draw["id"]),
             )
             conn.execute(
                 "UPDATE outputs SET health='QUARANTINED', note='superseded by verified attempt outputs' "
@@ -965,7 +983,6 @@ class Repository:
                     "INSERT OR IGNORE INTO selections(output_id, selected, updated_at, version) VALUES (?,0,?,0)",
                     (output["id"], now),
                 )
-            self.bump_source_result_revision(conn, draw["source_id"])
             if draw["block_id"]:
                 conn.execute(
                     "UPDATE blocks SET cursor = cursor + 1 WHERE id = ?", (draw["block_id"],)
@@ -988,6 +1005,7 @@ class Repository:
                 actor=actor,
                 payload={
                     "output_count": len(outputs),
+                    "result_revision": result_revision,
                     "manifest_hash": manifest_hash,
                     "manifest_path": manifest_path,
                 },
@@ -1036,6 +1054,16 @@ class Repository:
                 "UPDATE outputs SET health = ?, note = COALESCE(?, note) WHERE id = ?",
                 (health, note, output_id),
             )
+            if health != row["health"]:
+                conn.execute(
+                    """
+                    INSERT INTO source_review_state(source_id,version)
+                    SELECT d.source_id,1 FROM draws d JOIN attempts a ON a.id=d.accepted_attempt_id
+                     WHERE a.id=?
+                    ON CONFLICT(source_id) DO UPDATE SET version=version+1
+                    """,
+                    (row["attempt_id"],),
+                )
             self._event(
                 conn,
                 job_id=None,
@@ -1087,6 +1115,7 @@ class Repository:
         cursor_out_no: int = 0,
         direction: str = "forward",
         offset: Optional[int] = None,
+        review_view: str = "all",
     ) -> list[dict[str, Any]]:
         """Stable ``(draw_no, out_no)`` page.
 
@@ -1106,7 +1135,8 @@ class Repository:
                   AND o.health = 'VERIFIED'
                   AND {RETENTION_AVAILABLE}"""
         base = f"""
-            SELECT o.*, d.draw_no, d.accepted_attempt_id, a.attempt_no,
+            SELECT o.*, d.source_id, d.draw_no, d.accepted_attempt_id, a.attempt_no,
+                   {NEW_RESULT_SQL} AS is_new,
                    COALESCE(s.selected, 0) AS selected, s.version AS selection_version, s.viewed_at,
                    {RETENTION_STATE_SQL} AS retention_state, ret.purged_at, ret.cleanup_id AS retention_cleanup_id
             FROM outputs o
@@ -1114,7 +1144,7 @@ class Repository:
             JOIN draws d ON d.id = a.draw_id
             LEFT JOIN selections s ON s.output_id = o.id
             LEFT JOIN output_retention ret ON ret.output_id = o.id
-            WHERE d.source_id = ?{health_filter}
+            WHERE d.source_id = ?{health_filter} AND {REVIEW_OUTPUT_VIEWS[review_view]}
         """
         if offset is not None:
             rows = self.db.query_all(
@@ -1138,7 +1168,7 @@ class Repository:
         return items
 
     def count_outputs_for_source(
-        self, source_id: str, *, include_unhealthy: bool = False
+        self, source_id: str, *, include_unhealthy: bool = False, review_view: str = "all"
     ) -> int:
         health_filter = "" if include_unhealthy else f"""
               AND d.status = 'SUCCEEDED'
@@ -1150,7 +1180,7 @@ class Repository:
             SELECT COUNT(*) FROM outputs o
             JOIN attempts a ON a.id = o.attempt_id
             JOIN draws d ON d.id = a.draw_id
-            WHERE d.source_id = ?{health_filter}
+            WHERE d.source_id = ?{health_filter} AND {REVIEW_OUTPUT_VIEWS[review_view]}
             """,
             (source_id,),
         )
@@ -1163,6 +1193,7 @@ class Repository:
         draw_no: int,
         out_no: int,
         include_unhealthy: bool = False,
+        review_view: str = "all",
     ) -> int:
         health_filter = "" if include_unhealthy else f"""
               AND d.status = 'SUCCEEDED'
@@ -1174,7 +1205,7 @@ class Repository:
             SELECT COUNT(*) FROM outputs o
             JOIN attempts a ON a.id = o.attempt_id
             JOIN draws d ON d.id = a.draw_id
-            WHERE d.source_id = ?{health_filter}
+            WHERE d.source_id = ?{health_filter} AND {REVIEW_OUTPUT_VIEWS[review_view]}
               AND (d.draw_no < ? OR (d.draw_no = ? AND o.out_no < ?))
             """,
             (source_id, int(draw_no), int(draw_no), int(out_no)),
@@ -1238,7 +1269,7 @@ class Repository:
         return items, missing
 
     def output_cursor_bounds(
-        self, source_id: str, *, include_unhealthy: bool = False
+        self, source_id: str, *, include_unhealthy: bool = False, review_view: str = "all"
     ) -> tuple[Optional[tuple[int, int]], Optional[tuple[int, int]]]:
         health_filter = "" if include_unhealthy else f"""
               AND d.status = 'SUCCEEDED'
@@ -1251,7 +1282,7 @@ class Repository:
             FROM outputs o
             JOIN attempts a ON a.id = o.attempt_id
             JOIN draws d ON d.id = a.draw_id
-            WHERE d.source_id = ?{health_filter}
+            WHERE d.source_id = ?{health_filter} AND {REVIEW_OUTPUT_VIEWS[review_view]}
             ORDER BY d.draw_no ASC, o.out_no ASC LIMIT 1
             """,
             (source_id,),
@@ -1262,7 +1293,7 @@ class Repository:
             FROM outputs o
             JOIN attempts a ON a.id = o.attempt_id
             JOIN draws d ON d.id = a.draw_id
-            WHERE d.source_id = ?{health_filter}
+            WHERE d.source_id = ?{health_filter} AND {REVIEW_OUTPUT_VIEWS[review_view]}
             ORDER BY d.draw_no DESC, o.out_no DESC LIMIT 1
             """,
             (source_id,),
@@ -1593,236 +1624,128 @@ class Repository:
         "AND o.health='VERIFIED' AND " + RETENTION_AVAILABLE
     )
 
-    def _review_counts_sql(self) -> str:
+    def _review_group_query(self, where: str) -> str:
+        # The same projection drives navigation, counts, cleanup and export.
         available = self._REVIEW_AVAILABLE
         return f"""
-            (SELECT COUNT(*)
-               FROM draws d JOIN attempts a ON a.id=d.accepted_attempt_id
-               JOIN outputs o ON o.attempt_id=a.id
-              WHERE d.source_id=s.id AND {available}) AS available_count,
-            (SELECT COUNT(*)
-               FROM draws d JOIN attempts a ON a.id=d.accepted_attempt_id
-               JOIN outputs o ON o.attempt_id=a.id
-               JOIN selections sel ON sel.output_id=o.id AND sel.selected=1
-              WHERE d.source_id=s.id AND {available}) AS selected_count,
-            (SELECT COUNT(*) FROM draws d WHERE d.source_id=s.id AND d.status='PENDING')
-                AS pending_draws,
-            (SELECT COUNT(*) FROM draws d WHERE d.source_id=s.id) AS planned_draws,
-            (SELECT COUNT(*)
-               FROM selections sel JOIN outputs o ON o.id=sel.output_id
-               JOIN attempts a ON a.id=o.attempt_id JOIN draws d ON d.id=a.draw_id
-              WHERE d.source_id=s.id AND sel.viewed_at IS NOT NULL) AS viewed_count
-        """
-
-    def review_source_page(
-        self,
-        job_id: str,
-        *,
-        plan_version: int,
-        scope: str = "pending",
-        after_order: Optional[int] = None,
-        before_order: Optional[int] = None,
-        source_id: Optional[str] = None,
-        limit: int = 40,
-        conn: Optional[sqlite3.Connection] = None,
-    ) -> tuple[list[dict[str, Any]], Optional[int], Optional[int]]:
-        """Bounded, stable source_order navigation for result review.
-
-        Returns ``(rows, next_after_order, prev_before_order)``.  The pending
-        predicate is evaluated by SQL so the client never has to scan confirmed
-        pages one by one.  Logically removed sources keep their numbers and are
-        skipped without renumbering.
-        """
-        if scope not in {"pending", "all"}:
-            raise GachaError("BAD_REQUEST", "scope 只能是 pending 或 all。")
-        page_size = max(1, min(int(limit), 200))
-        if source_id is not None:
-            where = ["s.id=?", "s.job_id=?", "s.status!='REMOVED_BY_USER'"]
-            params: list[Any] = [int(plan_version), source_id, job_id]
-            order_sql = "ORDER BY s.source_order ASC LIMIT 1"
-        elif before_order is not None:
-            where = ["s.job_id=?", "s.status!='REMOVED_BY_USER'", "s.source_order < ?"]
-            params = [int(plan_version), job_id, int(before_order)]
-            order_sql = "ORDER BY s.source_order DESC LIMIT ?"
-        else:
-            where = ["s.job_id=?", "s.status!='REMOVED_BY_USER'", "s.source_order > ?"]
-            params = [int(plan_version), job_id, int(after_order or 0)]
-            order_sql = "ORDER BY s.source_order ASC LIMIT ?"
-        if source_id is None:
-            params.append(page_size)
-        where.append(
-            "EXISTS (SELECT 1 FROM draws d JOIN attempts a ON a.id=d.accepted_attempt_id "
-            "JOIN outputs o ON o.attempt_id=a.id "
-            f"WHERE d.source_id=s.id AND {self._REVIEW_AVAILABLE})"
-        )
-        if scope == "pending":
-            where.append("r.id IS NULL")
-        sql = f"""
-            SELECT s.id, s.job_id, s.source_order, s.original_name, s.status, s.size,
-                   s.sha256, s.width, s.height, s.image_format, s.result_revision,
-                   s.selection_version, s.created_at, s.removed_at,
-                   r.decision AS review_decision, r.confirmed_at AS review_confirmed_at,
-                   {self._review_counts_sql()}
-              FROM sources s
-              LEFT JOIN source_reviews r
-                ON r.source_id=s.id
-               AND r.result_revision=s.result_revision
-               AND r.selection_version=s.selection_version
-               AND r.plan_version=?
-             WHERE {' AND '.join(where)}
-             {order_sql}
-        """
-        if conn is not None:
-            rows = [dict(row) for row in conn.execute(sql, params)]
-        else:
-            rows = [dict(row) for row in self.db.query_all(sql, params)]
-        if before_order is not None and source_id is None:
-            rows.reverse()
-        if source_id is not None:
-            return rows, None, None
-        next_after = None
-        prev_before = None
-        if rows:
-            first = rows[0]
-            last = rows[-1]
-            forward = before_order is None
-            if forward and len(rows) == page_size:
-                probe_params = [int(plan_version), job_id, int(last["source_order"])]
-                probe_where = [
-                    "s.job_id=?", "s.status!='REMOVED_BY_USER'", "s.source_order > ?",
-                ]
-                if scope == "pending":
-                    probe_where.append("r.id IS NULL")
-                probe_where.append(
-                    "EXISTS (SELECT 1 FROM draws d "
-                    "JOIN attempts a ON a.id=d.accepted_attempt_id "
-                    "JOIN outputs o ON o.attempt_id=a.id "
-                    f"WHERE d.source_id=s.id AND {self._REVIEW_AVAILABLE})"
-                )
-                probe_sql = (
-                    "SELECT 1 FROM sources s LEFT JOIN source_reviews r "
-                    "ON r.source_id=s.id AND r.result_revision=s.result_revision "
-                    "AND r.selection_version=s.selection_version AND r.plan_version=? "
-                    f"WHERE {' AND '.join(probe_where)} LIMIT 1"
-                )
-                found = (
-                    conn.execute(probe_sql, probe_params).fetchone()
-                    if conn is not None
-                    else self.db.query_one(probe_sql, probe_params)
-                )
-                if found:
-                    next_after = int(last["source_order"])
-            # A backward page always knows the group after it (its last row).
-            if not forward or len(rows) == page_size:
-                probe_sql = (
-                    "SELECT 1 FROM sources s LEFT JOIN source_reviews r "
-                    "ON r.source_id=s.id AND r.result_revision=s.result_revision "
-                    "AND r.selection_version=s.selection_version AND r.plan_version=? "
-                    "WHERE s.job_id=? AND s.status!='REMOVED_BY_USER' "
-                    "AND s.source_order < ? "
-                    + ("AND r.id IS NULL " if scope == "pending" else "")
-                    + "AND EXISTS (SELECT 1 FROM draws d "
-                    "JOIN attempts a ON a.id=d.accepted_attempt_id "
-                    "JOIN outputs o ON o.attempt_id=a.id "
-                    f"WHERE d.source_id=s.id AND {self._REVIEW_AVAILABLE}) LIMIT 1"
-                )
-                probe_params = [int(plan_version), job_id, int(first["source_order"])]
-                # NOTE: join placeholder precedes WHERE placeholders in probe_sql.
-                found = (
-                    conn.execute(probe_sql, probe_params).fetchone()
-                    if conn is not None
-                    else self.db.query_one(probe_sql, probe_params)
-                )
-                if found:
-                    prev_before = int(first["source_order"])
-        return rows, next_after, prev_before
-
-    def review_next_pending(
-        self,
-        job_id: str,
-        *,
-        plan_version: int,
-        after_order: int,
-        conn: Optional[sqlite3.Connection] = None,
-    ) -> Optional[dict[str, Any]]:
-        rows, _, _ = self.review_source_page(
-            job_id,
-            plan_version=plan_version,
-            scope="pending",
-            after_order=int(after_order),
-            limit=1,
-            conn=conn,
-        )
-        return rows[0] if rows else None
-
-    def review_summary(
-        self,
-        job_id: str,
-        *,
-        plan_version: int,
-        conn: Optional[sqlite3.Connection] = None,
-    ) -> dict[str, int]:
-        """One consistent aggregate of review progress for the whole job."""
-        available = self._REVIEW_AVAILABLE
-        sql = f"""
-            SELECT
-              COUNT(*) AS total_sources,
-              COALESCE(SUM(CASE WHEN s.status!='REMOVED_BY_USER' THEN 1 ELSE 0 END), 0)
-                  AS active_sources
-            FROM sources s WHERE s.job_id=?
-        """
-        base = (
-            conn.execute(sql, (job_id,)).fetchone()
-            if conn is not None
-            else self.db.query_one(sql, (job_id,))
-        )
-        sql2 = f"""
-            SELECT
-              COALESCE(SUM(CASE WHEN q.available_count>0 THEN 1 ELSE 0 END), 0)
-                  AS reviewable_sources,
-              COALESCE(SUM(CASE WHEN q.available_count>0 AND r.id IS NULL THEN 1 ELSE 0 END), 0)
-                  AS pending_sources,
-              COALESCE(SUM(CASE WHEN r.id IS NOT NULL THEN 1 ELSE 0 END), 0)
-                  AS confirmed_sources,
-              COALESCE(SUM(CASE WHEN r.decision='SELECTED' THEN 1 ELSE 0 END), 0)
-                  AS selected_groups,
-              COALESCE(SUM(CASE WHEN r.decision='SKIPPED' THEN 1 ELSE 0 END), 0)
-                  AS skipped_groups,
-              COALESCE(SUM(CASE WHEN q.available_count=0 THEN 1 ELSE 0 END), 0)
-                  AS no_result_sources,
-              COALESCE(SUM(q.selected_count), 0) AS selected_outputs,
-              COALESCE(SUM(q.available_count), 0) AS available_outputs,
-              COALESCE(SUM(q.pending_draws), 0) AS pending_draws
-            FROM (
-              SELECT s.id, s.result_revision, s.selection_version,
-                     (SELECT COUNT(*)
-                        FROM draws d JOIN attempts a ON a.id=d.accepted_attempt_id
+            WITH group_counts AS (
+                SELECT s.*,
+                       COALESCE(m.version,0) AS review_version, COALESCE(m.deferred,0) AS deferred,
+                       r.decision AS last_decision, r.confirmed_at AS review_confirmed_at,
+                       r.selection_version AS reviewed_selection_version, r.reason AS review_reason,
+                       (SELECT COUNT(*) FROM draws d JOIN attempts a ON a.id=d.accepted_attempt_id
                         JOIN outputs o ON o.attempt_id=a.id
-                       WHERE d.source_id=s.id AND {available}) AS available_count,
-                     (SELECT COUNT(*)
-                        FROM draws d JOIN attempts a ON a.id=d.accepted_attempt_id
+                        WHERE d.source_id=s.id AND {available}) AS available_count,
+                       (SELECT COUNT(*) FROM draws d JOIN attempts a ON a.id=d.accepted_attempt_id
                         JOIN outputs o ON o.attempt_id=a.id
                         JOIN selections sel ON sel.output_id=o.id AND sel.selected=1
-                       WHERE d.source_id=s.id AND {available}) AS selected_count,
-                     (SELECT COUNT(*) FROM draws d
-                       WHERE d.source_id=s.id AND d.status='PENDING') AS pending_draws
-                FROM sources s
-               WHERE s.job_id=? AND s.status!='REMOVED_BY_USER'
-            ) q
-            LEFT JOIN source_reviews r
-              ON r.source_id=q.id
-             AND r.result_revision=q.result_revision
-             AND r.selection_version=q.selection_version
-             AND r.plan_version=?
+                        WHERE d.source_id=s.id AND {available}) AS selected_count,
+                       (SELECT COUNT(*) FROM draws d JOIN attempts a ON a.id=d.accepted_attempt_id
+                        JOIN outputs o ON o.attempt_id=a.id
+                        WHERE d.source_id=s.id AND {available} AND {NEW_RESULT_SQL}) AS new_count,
+                       (SELECT COUNT(*) FROM draws d WHERE d.source_id=s.id AND d.status='PENDING') AS pending_draws,
+                       (SELECT COUNT(*) FROM draws d WHERE d.source_id=s.id AND d.status='SUCCEEDED') AS succeeded_draws,
+                       (SELECT COUNT(*) FROM draws d WHERE d.source_id=s.id) AS planned_draws,
+                       (SELECT MAX(draw_no) FROM draws d WHERE d.source_id=s.id) AS max_draw_no,
+                       (SELECT COUNT(*) FROM draws d JOIN attempts a ON a.id=d.accepted_attempt_id
+                        JOIN outputs o ON o.attempt_id=a.id JOIN selections sel ON sel.output_id=o.id
+                        WHERE d.source_id=s.id AND sel.viewed_at IS NOT NULL) AS viewed_count
+                  FROM sources s
+                  LEFT JOIN source_review_state m ON m.source_id=s.id
+                  LEFT JOIN source_reviews r ON r.id=m.review_id
+                 WHERE {where}
+            ), review_groups AS (
+                SELECT *, CASE
+                    WHEN last_decision='SKIPPED' THEN 'SKIPPED'
+                    WHEN last_decision='SELECTED' AND selection_version=reviewed_selection_version
+                         AND selected_count>0 THEN 'SELECTED'
+                END AS review_decision
+                FROM group_counts
+            )
         """
-        row = (
-            conn.execute(sql2, (job_id, int(plan_version))).fetchone()
-            if conn is not None
-            else self.db.query_one(sql2, (job_id, int(plan_version)))
+
+    def review_group(self, source_id: str, *, conn: Optional[sqlite3.Connection] = None) -> Optional[dict[str, Any]]:
+        sql = self._review_group_query("s.id=?") + "SELECT * FROM review_groups"
+        row = conn.execute(sql, (source_id,)).fetchone() if conn is not None else self.db.query_one(sql, (source_id,))
+        return _dict(row)
+
+    def review_source_page(
+        self, job_id: str, *, scope: str, after_order: Optional[int] = None,
+        before_order: Optional[int] = None, limit: int = 40, conn: sqlite3.Connection,
+    ) -> tuple[list[dict[str, Any]], Optional[int], Optional[int]]:
+        page_size = max(1, min(int(limit), 200))
+        backward = before_order is not None
+        order = "DESC" if backward else "ASC"
+        comparison = "<" if backward else ">"
+        boundary = before_order if backward else (after_order or 0)
+        base = self._review_group_query("s.job_id=? AND s.status!='REMOVED_BY_USER'")
+        condition = REVIEW_SCOPES[scope]
+        rows = [dict(row) for row in conn.execute(
+            base + f"SELECT * FROM review_groups WHERE {condition} AND source_order {comparison} ? "
+                   f"ORDER BY source_order {order} LIMIT ?",
+            (job_id, boundary, page_size + 1),
+        )]
+        more = len(rows) > page_size
+        rows = rows[:page_size]
+        if not rows:
+            return [], None, None
+        if backward:
+            rows.reverse()
+        first, last = rows[0]["source_order"], rows[-1]["source_order"]
+        # Probe the opposite direction even on a short last page or a jump.
+        other_boundary = last if backward else first
+        opposite = ">" if backward else "<"
+        other = bool(conn.execute(
+            base + f"SELECT 1 FROM review_groups WHERE {condition} AND source_order {opposite} ? LIMIT 1",
+            (job_id, other_boundary),
+        ).fetchone())
+        return rows, last if (other if backward else more) else None, first if (more if backward else other) else None
+
+    def review_next_group(
+        self, job_id: str, *, scope: str, after_order: int, conn: sqlite3.Connection,
+    ) -> Optional[dict[str, Any]]:
+        base = self._review_group_query("s.job_id=? AND s.status!='REMOVED_BY_USER' AND s.source_order>?")
+        row = conn.execute(
+            base + f"SELECT * FROM review_groups WHERE {REVIEW_SCOPES[scope]} ORDER BY source_order LIMIT 1",
+            (job_id, after_order),
+        ).fetchone()
+        return _dict(row)
+
+    def review_group_in_scope(
+        self, source_id: str, job_id: str, scope: str, conn: sqlite3.Connection,
+    ) -> Optional[dict[str, Any]]:
+        base = self._review_group_query("s.id=? AND s.job_id=? AND s.status!='REMOVED_BY_USER'")
+        return _dict(conn.execute(
+            base + f"SELECT * FROM review_groups WHERE {REVIEW_SCOPES[scope]}", (source_id, job_id)
+        ).fetchone())
+
+    def review_summary(
+        self, job_id: str, *, plan_version: Optional[int] = None, conn: Optional[sqlite3.Connection] = None,
+    ) -> dict[str, int]:
+        scope_columns = {
+            "all": "active_sources", "pending": "pending_sources", "selected": "selected_groups",
+            "skipped": "skipped_groups", "new": "new_groups", "empty": "no_result_sources",
+            "deferred": "deferred_groups",
+        }
+        aggregates = ", ".join(
+            f"SUM(CASE WHEN {REVIEW_SCOPES[scope]} THEN 1 ELSE 0 END) AS {column}"
+            for scope, column in scope_columns.items()
         )
-        result = {key: int(value or 0) for key, value in (dict(base) if base else {}).items()}
-        result.update({key: int(value or 0) for key, value in (dict(row) if row else {}).items()})
-        result["plan_version"] = int(plan_version)
+        base = self._review_group_query("s.job_id=? AND s.status!='REMOVED_BY_USER'")
+        sql = base + f"""
+            SELECT {aggregates},
+                   (SELECT COUNT(*) FROM sources WHERE job_id=?) AS total_sources,
+                   SUM(available_count>0 AND NOT deferred) AS reviewable_sources,
+                   SUM(available_count) AS available_outputs, SUM(selected_count) AS selected_outputs,
+                   SUM(pending_draws) AS pending_draws, SUM(CASE WHEN NOT deferred THEN new_count END) AS new_outputs
+              FROM review_groups
+        """
+        params = (job_id, job_id)
+        row = conn.execute(sql, params).fetchone() if conn is not None else self.db.query_one(sql, params)
+        result = {key: int(value or 0) for key, value in dict(row).items()}
+        result["confirmed_sources"] = result["selected_groups"] + result["skipped_groups"]
+        if plan_version is not None:
+            result["plan_version"] = int(plan_version)
         return result
 
     def review_selected_outputs(
@@ -1834,19 +1757,16 @@ class Repository:
     ) -> tuple[int, list[str]]:
         available = self._REVIEW_AVAILABLE
         sql = f"""
-            SELECT o.id
+            SELECT o.id, COUNT(*) OVER () AS total
               FROM draws d JOIN attempts a ON a.id=d.accepted_attempt_id
               JOIN outputs o ON o.attempt_id=a.id
               JOIN selections sel ON sel.output_id=o.id AND sel.selected=1
              WHERE d.source_id=? AND {available}
-             ORDER BY d.draw_no ASC, o.out_no ASC
+             ORDER BY d.draw_no ASC, o.out_no ASC LIMIT ?
         """
-        if conn is not None:
-            rows = list(conn.execute(sql, (source_id,)))
-        else:
-            rows = list(self.db.query_all(sql, (source_id,)))
-        ids = [str(row[0]) for row in rows]
-        return len(ids), ids[: max(1, min(int(limit), 1000))]
+        params = (source_id, max(1, min(int(limit), 1000)))
+        rows = list(conn.execute(sql, params)) if conn is not None else self.db.query_all(sql, params)
+        return (int(rows[0]["total"]) if rows else 0), [str(row["id"]) for row in rows]
 
     # ------------------------------------------------- retention / cleanup
     def get_storage_revision(

@@ -60,6 +60,7 @@ class ReviewSessionTests(unittest.IsolatedAsyncioTestCase):
             "expected_result_revision": versions["result_revision"],
             "expected_selection_version": versions["selection_version"],
             "expected_plan_version": versions["plan_version"],
+            "expected_review_version": versions["review_version"],
         }
 
     def _select(self, source_id, count=1):
@@ -157,7 +158,7 @@ class ReviewSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resumed["resume"]["mode"], "NEXT_PENDING")
         self.assertEqual(resumed["resume"]["source"]["source_order"], 2)
 
-    def test_decision_rules_require_saved_selection_and_zero_for_skip(self):
+    def test_keep_requires_a_candidate_and_skip_preserves_candidate_marks(self):
         opened = self.svc.review.open_session(self.job["id"])
         source = opened["resume"]["source"]
         with self.assertRaises(GachaError) as caught:
@@ -168,20 +169,18 @@ class ReviewSessionTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(caught.exception.code, "STATE_CONFLICT")
         self._select(source["id"], 1)
-        with self.assertRaises(GachaError) as caught:
-            self.svc.review.decide_from_body(
-                opened["session"]["id"],
-                self._decide_body(source["id"], "SKIPPED", opened["session"]),
-                "action-skip-with-selection",
-            )
-        self.assertEqual(caught.exception.code, "STATE_CONFLICT")
-        self.assertIn("已选 1 张", caught.exception.message)
-        self.assertEqual(
-            self.harness.runtime.db.query_one("SELECT COUNT(*) FROM source_reviews")[0],
-            0,
+        result = self.svc.review.decide_from_body(
+            opened["session"]["id"],
+            {**self._decide_body(source["id"], "SKIPPED", opened["session"]), "reason": "以后重选"},
+            "action-skip-with-selection",
         )
-        # The failed attempts did not advance the session.
-        self.assertEqual(self._session()["version"], opened["session"]["version"])
+        self.assertEqual(result["next"]["source"]["source_order"], 2)
+        self.assertEqual(result["summary"]["pending_sources"], 3)
+        self.assertEqual(result["session"]["round"]["skipped"], 1)
+        skipped = self.svc.review.list_sources(self.job["id"], scope="skipped")["items"]
+        self.assertEqual([item["id"] for item in skipped], [source["id"]])
+        self.assertEqual(skipped[0]["summary"]["selected"], 1)
+        self.assertEqual(skipped[0]["review"]["reason"], "以后重选")
 
     def test_all_expected_versions_are_required_and_zero_is_legitimate(self):
         from comfyui_gacha_master.backend.review import _int_field
@@ -301,6 +300,66 @@ class ReviewSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.code, "IDEMPOTENCY_CONFLICT")
         self.assertEqual(self._session()["version"], version)
 
+    async def test_append_keeps_decisions_and_acknowledges_only_the_observed_results(self):
+        first, skipped, other = self.svc.list_sources(self.job["id"])["items"]
+        self._select(first["id"])
+        self.svc.confirm_source_review(first["id"], decision="SELECTED")
+        self.svc.confirm_source_review(skipped["id"], decision="SKIPPED")
+        scope = self.svc.review.open_session(self.job["id"], scope="selected")
+        before = self._decide_body(first["id"], "SELECTED", scope["session"])
+        self.svc.append_block(other["id"], count=1, priority="tail")
+        # The captured plan version is older, but the judged group is unchanged.
+        decided = self.svc.review.decide_from_body(scope["session"]["id"], before, "other-plan")
+        self.assertEqual(decided["review"]["decision"], "SELECTED")
+        self.assertEqual(self.svc.review.source_state(other["id"])["review"]["new_count"], 0)
+        self.svc.append_block(first["id"], count=2, priority="priority")
+        self.svc.append_block(skipped["id"], count=1, priority="tail")
+        self.assertEqual(self.svc.review.source_state(first["id"])["review"]["new_count"], 0)
+        self.assertEqual(self.svc.review.source_state(skipped["id"])["review"]["decision"], "SKIPPED")
+        self.harness.engine.outputs_per_attempt = 30
+        self.harness.engine.lookup_delay = 0.45
+        self.svc.start_job(self.job["id"])
+        for _ in range(150):
+            state = self.svc.review.source_state(first["id"])
+            if state["review"]["new_count"] == 30:
+                break
+            await asyncio.sleep(0.03)
+        self.assertEqual(state["review"]["new_count"], 30)
+        self.assertEqual(state["review"]["decision"], "SELECTED")
+        opened = self.svc.review.open_session(
+            self.job["id"], scope="new", start_source_id=first["id"], restart=True,
+            expected_version=decided["session"]["version"],
+        )
+        stale = self._decide_body(first["id"], "ACK_NEW", opened["session"], offset=state["versions"])
+        self.harness.wait_job(self.job["id"], timeout=30)
+        first_page = self.svc.list_outputs(first["id"], review_view="new", limit=50)
+        later = self.svc.list_outputs(first["id"], review_view="new", limit=50, offset=50)
+        ids = [out["id"] for out in first_page["items"] + later["items"]]
+        self.assertEqual((first_page["total"], len(ids), len(set(ids))), (60, 60, 60))
+        self.assertEqual(self.svc.review.source_state(skipped["id"])["review"]["new_count"], 30)
+        with self.assertRaises(GachaError) as ctx:
+            self.svc.review.decide_from_body(opened["session"]["id"], stale, "stale-new")
+        self.assertEqual(ctx.exception.code, "VERSION_CONFLICT")
+        self.svc.mark_viewed(ids[-1])
+        jump = self.svc.review.save_position(opened["session"]["id"], {
+            "expected_version": opened["session"]["version"], "current_source_id": first["id"],
+            "current_output_id": ids[-1], "result_offset": 0, "result_view": "new",
+        })
+        self.assertEqual(jump["session"]["current"]["result_offset"], 59)
+        self.assertEqual(self.svc.review.source_state(first["id"])["review"]["new_count"], 60)
+        real = self.svc.review.source_state(first["id"], view="new", offset=0, output_id=ids[-1])
+        self.assertEqual(real["page"]["offset"], 50)
+        self.assertEqual(real["page"]["items"][-1]["id"], ids[-1])
+        old_choice = real["source"]["selection_version"]
+        ack = self.svc.review.decide_from_body(
+            jump["session"]["id"], self._decide_body(first["id"], "ACK_NEW", jump["session"]), "ack-seen",
+        )
+        self.assertEqual(ack["next"]["source"]["id"], skipped["id"])
+        current = self.svc.review.source_state(first["id"])
+        self.assertEqual((current["review"]["new_count"], current["review"]["decision"], current["selected"]),
+                         (0, "SELECTED", 1))
+        self.assertEqual(current["source"]["selection_version"], old_choice)
+
     def test_transaction_rolls_back_when_fault_happens_before_commit(self):
         opened = self.svc.review.open_session(self.job["id"])
         source = opened["resume"]["source"]
@@ -410,7 +469,7 @@ class ReviewSessionTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(advanced["session"]["current"]["source_order"], 3)
         restored = self.svc.restore_backup(backup["id"])
-        self.assertEqual(restored["schema_version"], 4)
+        self.assertEqual(restored["schema_version"], 5)
         after = self.svc.review.get_session(self.job["id"])
         self.assertEqual(after["session"]["version"], saved["session"]["version"])
         self.assertEqual(after["session"]["current"]["source_order"], 2)
@@ -576,10 +635,12 @@ class ReviewNavigationFixtureTests(unittest.TestCase):
         self.assertEqual(back["items"][-1]["source_order"], 40)
 
     def test_boundary_200_201_resumes_at_next_pending_group(self):
-        # Fixture reviews for groups 1..200, then a real decision on group 200.
+        # Include groups across the old 200-row window and leave holes after it.
+        skipped = [source for source in self.sources if source["source_order"] <= 201
+                   or source["source_order"] in {203, 205}]
         now = "2026-11-16T00:00:00Z"
         with self.h.runtime.db.tx() as conn:
-            for source in self.sources[:200]:
+            for source in skipped:
                 conn.execute(
                     "INSERT INTO source_reviews(id, source_id, result_revision, "
                     "selection_version, plan_version, decision, confirmed_at) "
@@ -587,33 +648,35 @@ class ReviewNavigationFixtureTests(unittest.TestCase):
                     "FROM sources WHERE id=?",
                     (f"review-{source['id']}", now, source["id"]),
                 )
-        opened = self.svc.review.open_session(self.job["id"])
-        # Pending scope now starts at 201.
-        self.assertEqual(opened["resume"]["source"]["source_order"], 201)
-        self.assertEqual(opened["summary"]["pending_sources"], 5)
-        page = self.svc.review.list_sources(
-            self.job["id"], scope="pending", after_order=200, limit=40
-        )
-        self.assertEqual(
-            [item["source_order"] for item in page["items"]], [201, 202, 203, 204, 205]
-        )
-        # Reopen group 200 explicitly and confirm it through the real
-        # transaction; the continuation boundary must be 201.
+                conn.execute(
+                    "INSERT INTO source_review_state(source_id,review_id,seen_revision,version) "
+                    "SELECT source_id,id,result_revision,1 FROM source_reviews WHERE source_id=?",
+                    (source["id"],),
+                )
         source_200 = self.sources[199]
-        saved = self.svc.review.save_position(
-            opened["session"]["id"],
-            {
-                "expected_version": opened["session"]["version"],
-                "current_source_id": source_200["id"],
-            },
+        opened = self.svc.review.open_session(self.job["id"], scope="skipped", start_source_id=source_200["id"])
+        self.assertEqual(opened["resume"]["source"]["source_order"], 200)
+        self.assertEqual(opened["summary"]["pending_sources"], 205)
+        self.assertEqual(opened["summary"]["skipped_groups"], 203)
+        page = self.svc.review.list_sources(
+            self.job["id"], scope="skipped", after_order=200, limit=40
         )
+        self.assertEqual(page["filtered_sources"], 203)
+        self.assertEqual(
+            [item["source_order"] for item in page["items"]], [201, 203, 205]
+        )
+        before = self.svc.review.list_sources(
+            self.job["id"], scope="skipped", before_order=page["prev_before_order"], limit=2
+        )
+        self.assertEqual([item["source_order"] for item in before["items"]], [199, 200])
+        self.assertEqual(before["next_after_order"], 200)
         versions = self.svc.review.source_state(source_200["id"])["versions"]
         result = self.svc.review.decide_from_body(
             opened["session"]["id"],
             {
                 "source_id": source_200["id"],
                 "decision": "SKIPPED",
-                "expected_session_version": saved["session"]["version"],
+                "expected_session_version": opened["session"]["version"],
                 "expected_result_revision": versions["result_revision"],
                 "expected_selection_version": versions["selection_version"],
                 "expected_plan_version": versions["plan_version"],
@@ -624,6 +687,7 @@ class ReviewNavigationFixtureTests(unittest.TestCase):
         resumed = self.svc.review.get_session(self.job["id"])
         self.assertEqual(resumed["resume"]["mode"], "NEXT_PENDING")
         self.assertEqual(resumed["resume"]["source"]["source_order"], 201)
+        self.assertEqual(resumed["session"]["scope"], "skipped")
 
     def test_same_group_result_offset_restores_page_for_1000_outputs(self):
         # One fixture source with 1000 healthy OUTs spanning result pages.
