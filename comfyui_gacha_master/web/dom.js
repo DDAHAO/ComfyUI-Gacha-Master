@@ -173,7 +173,7 @@ function focusableElements(dialog) {
   });
 }
 
-export function modal({ title, wide = false, onClose, initialFocus, description } = {}) {
+export function modal({ title, wide = false, onClose, beforeClose, initialFocus, description } = {}) {
   const previousActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const root = h("div", { class: "gm-modal-overlay", role: "presentation" },
     h("div", {
@@ -257,8 +257,15 @@ export function modal({ title, wide = false, onClose, initialFocus, description 
     }
   }
 
-  function close(reason = "program") {
+  let closeCheck = null;
+  function close(reason = "program", approved = false) {
     if (closed) return;
+    if (beforeClose && !approved && ["exit", "escape", "button", "backdrop", "done", "export"].includes(reason)) {
+      closeCheck ||= Promise.resolve().then(() => beforeClose(reason)).then((ok) => {
+        if (ok) close(reason, true);
+      }).catch((error) => console.error(error)).finally(() => { closeCheck = null; });
+      return closeCheck;
+    }
     closed = true;
     const index = modalStack.indexOf(entry);
     if (index >= 0) modalStack.splice(index, 1);

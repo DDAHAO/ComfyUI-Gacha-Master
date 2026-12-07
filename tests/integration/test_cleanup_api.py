@@ -145,6 +145,14 @@ class CleanupApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         self.assertEqual(len(page["data"]["items"]), 2)
         self.assertIsNotNone(page["data"]["next_cursor"])
+        purged = page["data"]["items"][0]["output_id"]
+        preview_url = f"/gacha_master/v1/outputs/{purged}/preview?edge=960"
+        async with self.client.get(preview_url) as response:
+            self.assertEqual(response.status, 200)
+            cached_preview = {"If-None-Match": response.headers["ETag"]}
+            self.assertTrue(await response.read())
+        async with self.client.get(preview_url, headers=cached_preview) as response:
+            self.assertEqual(response.status, 304)
         body = {
             "plan_token": preview["plan_token"],
             "expected_candidate_count": preview["candidate_count"],
@@ -187,8 +195,10 @@ class CleanupApiTests(unittest.IsolatedAsyncioTestCase):
         response, history = await self.get(f"/jobs/{self.job['id']}/cleanups")
         self.assertEqual(response.status, 200)
         self.assertTrue(any(item["id"] == run["id"] for item in history["data"]["items"]))
-        # Purged image and thumbnail are explicitly gone, not "corrupt".
-        purged = page["data"]["items"][0]["output_id"]
+        # Conditional preview reads still check whether the output was retained.
+        async with self.client.get(preview_url, headers=cached_preview) as response:
+            self.assertEqual(response.status, 410)
+            self.assertEqual((await response.json())["error"]["code"], "OUTPUT_PURGED")
         response, payload = await self.get(f"/outputs/{purged}/image")
         self.assertEqual(response.status, 410)
         self.assertEqual(payload["error"]["code"], "OUTPUT_PURGED")

@@ -14,13 +14,14 @@ import logging
 import os
 import tempfile
 import traceback
-from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import urlsplit
 
 from aiohttp import web
 
 from . import storage
+from .display_images import CURRENT, THUMBNAIL, DisplayImages, ImageAsset
 from .errors import GachaError
 from .states import ExportItemStatus, OutputHealth, ReviewDecision
 from .util import (
@@ -34,9 +35,6 @@ from .util import (
 
 LOGGER = logging.getLogger("gacha.api")
 PREVIEW_EDGES = (640, 960, 1280)
-PREVIEW_MAX_ITEMS = 96
-PREVIEW_MAX_BYTES = 32 * 1024 * 1024
-PREVIEW_MAX_PENDING = 8
 
 
 def _json_error(exc: GachaError) -> web.Response:
@@ -168,10 +166,14 @@ class Api:
         self.engine_provider = engine_provider
         self.prefix = prefix.rstrip("/")
         self.copy_executor = copy_executor
-        self._preview_cache = OrderedDict()
-        self._preview_bytes = 0
-        self._preview_pending = {}
-        self._preview_workers = asyncio.Semaphore(2)
+        self._image_io = ThreadPoolExecutor(max_workers=4, thread_name_prefix="gacha-image-io")
+        self._image_io_slots = asyncio.Semaphore(8)
+        self._review_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gacha-review-write")
+        self._review_write_slots = asyncio.Semaphore(16)
+        self._images = DisplayImages(
+            root=service.paths.thumbnails_root, disk_reserve=lambda: int(service.settings.disk_reserve),
+            io=self._run_image_io,
+        )
         self.handlers: dict[str, Any] = {}
         for method, path, name in self.ROUTE_SPECS:
             self.handlers[name] = self.route(path, method.upper())(getattr(self, name))
@@ -180,6 +182,38 @@ class Api:
     async def _run_sync(self, fn, *args, **kwargs):
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, lambda: fn(*args, **kwargs))
+
+    @staticmethod
+    async def _run_bounded(executor, slots, fn, *args, **kwargs):
+        await slots.acquire()
+        try:
+            future = asyncio.get_running_loop().run_in_executor(executor, lambda: fn(*args, **kwargs))
+        except BaseException:
+            slots.release()
+            raise
+
+        def done(completed):
+            slots.release()
+            if not completed.cancelled():
+                completed.exception()
+
+        future.add_done_callback(done)
+        return await asyncio.shield(future)
+
+    async def _run_image_io(self, fn, *args):
+        return await self._run_bounded(self._image_io, self._image_io_slots, fn, *args)
+
+    async def _run_review_write(self, fn, *args, **kwargs):
+        return await self._run_bounded(self._review_writer, self._review_write_slots, fn, *args, **kwargs)
+
+    def close(self) -> None:
+        self._images.close()
+        self._image_io.shutdown(wait=True, cancel_futures=True)
+        self._review_writer.shutdown(wait=True)
+
+    def _last_event_seq(self) -> int:
+        with self.repo.db.read_snapshot() as conn:
+            return self.repo.last_event_seq(conn=conn)
 
     def route(self, path: str, method: str = "GET"):
         full = self.prefix + path
@@ -199,13 +233,14 @@ class Api:
                         {
                             "schema_version": 1,
                             "data": result,
-                            "event_seq": self.repo.last_event_seq(),
+                            "event_seq": await self._run_sync(self._last_event_seq),
                         },
                         status=status,
                     )
                 except GachaError as exc:
                     exc.with_trace(trace_id)
-                    LOGGER.warning("api %s %s -> %s: %s", method, full, exc.code, exc.message)
+                    if "retry_after_ms" not in exc.details:
+                        LOGGER.warning("api %s %s -> %s: %s", method, full, exc.code, exc.message)
                     return _json_error(exc)
                 except Exception as exc:
                     LOGGER.error("api %s %s internal error: %s\n%s", method, full, exc, traceback.format_exc())
@@ -265,7 +300,7 @@ class Api:
                 "filesystem_no_replace_publish": False,
                 "warnings": [f"adapter unavailable: {type(exc).__name__}: {exc}"],
             }
-        publish_ok = self.repo.get_runtime_meta("filesystem_no_replace_publish") == "true"
+        publish_ok = await self._run_sync(self.repo.get_runtime_meta, "filesystem_no_replace_publish") == "true"
         caps.update(
             {
                 "schema_version": 1,
@@ -363,7 +398,7 @@ class Api:
         )
         return web.FileResponse(
             upload["path"],
-            headers={"Content-Type": mime, "Cache-Control": "private, max-age=300"},
+            headers={"Content-Type": mime, "Cache-Control": "private, no-cache"},
         )
 
     async def scan_inputs(self, request: web.Request):
@@ -473,7 +508,7 @@ class Api:
 
     async def job_recovery(self, request: web.Request):
         job_id = request.match_info["job_id"]
-        job = self.repo.get_job(job_id)
+        job = await self._run_sync(self.repo.get_job, job_id)
         if job is None:
             raise GachaError("NOT_FOUND", "任务不存在。")
         engine = await self.engine_provider()
@@ -487,7 +522,9 @@ class Api:
 
     async def review_session(self, request: web.Request):
         return await self._run_sync(
-            self.service.review.get_session, request.match_info["job_id"]
+            self.service.review.get_session, request.match_info["job_id"],
+            known_session=request.query.get("session_version"), known_data=request.query.get("data_version"),
+            known_epoch=request.query.get("storage_epoch"),
         )
 
     async def open_review_session(self, request: web.Request):
@@ -502,6 +539,9 @@ class Api:
             start_output_id=body.get("start_output_id"),
             restart=body.get("restart") is True,
             expected_version=body.get("expected_version"),
+            supersedes_position=body.get("supersedes_position_op_id"),
+            expected_source_id=body.get("expected_source_id"),
+            storage_epoch=body.get("storage_epoch"),
         )
 
     async def review_sources(self, request: web.Request):
@@ -529,7 +569,7 @@ class Api:
         body = await _read_json(request)
         if not isinstance(body, dict):
             raise GachaError("BAD_REQUEST", "请求必须是 JSON 对象。")
-        return await self._run_sync(
+        return await self._run_review_write(
             self.service.review.save_position,
             request.match_info["session_id"],
             body,
@@ -542,7 +582,7 @@ class Api:
         action_id = request.headers.get("Idempotency-Key") or str(
             body.get("action_id") or ""
         )
-        return await self._run_sync(
+        return await self._run_review_write(
             self.service.review.decide_from_body,
             request.match_info["session_id"],
             body,
@@ -553,7 +593,7 @@ class Api:
         body = await _read_json(request)
         if not isinstance(body, dict):
             raise GachaError("BAD_REQUEST", "请求必须是 JSON 对象。")
-        return await self._run_sync(
+        return await self._run_review_write(
             self.service.review.back, request.match_info["session_id"], body
         )
 
@@ -647,18 +687,20 @@ class Api:
 
     async def selection(self, request: web.Request):
         body = await _read_json(request)
-        if not isinstance(body.get("selected"), bool):
+        if not isinstance(body, dict) or not isinstance(body.get("selected"), bool):
             raise GachaError("BAD_REQUEST", "selected 必须是布尔值。")
-        return await self._run_sync(
+        return await self._run_review_write(
             self.service.set_selection,
             request.match_info["output_id"],
             bool(body["selected"]),
             expected_version=body.get("expected_version"),
             review_group=body.get("review_group") is True,
+            action_id=request.headers.get("Idempotency-Key"),
+            storage_epoch=body.get("storage_epoch"),
         )
 
     async def viewed(self, request: web.Request):
-        return await self._run_sync(self.service.mark_viewed, request.match_info["output_id"])
+        return await self._run_review_write(self.service.mark_viewed, request.match_info["output_id"])
 
     # ------------------------------------------------------------ images
     def _source_path(self, source: dict[str, Any]) -> str:
@@ -676,128 +718,143 @@ class Api:
                 raise GachaError("PATH_NOT_ALLOWED", "快照路径不在任务目录内。")
         else:
             allowed = self.service.inputs.resolve_allowed_root(os.path.dirname(path))
-        if not os.path.isfile(path):
-            raise GachaError("INPUT_MISSING", "原图文件缺失。", source_id=source["id"])
         return path
 
     def _output_path(self, output: dict[str, Any]) -> str:
         rel = str(output["rel_path"]).replace("\\", "/")
         path = os.path.join(self.service.paths.results_root, *rel.split("/"))
         require_within(self.service.paths.results_root, path, what="结果文件")
-        if not os.path.isfile(path):
-            raise GachaError("OUTPUT_MISSING", "结果文件缺失。", output_id=output["id"])
         return path
 
-    async def source_image(self, request: web.Request):
-        source = self.repo.get_source(request.match_info["source_id"])
+    def _check_image_file(self, path, row, display):
+        if display:
+            return ImageAsset.from_file(path, row["sha256"], int(self.service.settings.decode_max_pixels))
+        if not os.path.isfile(path):
+            raise FileNotFoundError(path)
+        return None
+
+    def _source_image_info(self, source_id, display=False):
+        with self.repo.db.read_snapshot() as conn:
+            source = self.repo.get_source(source_id, conn=conn)
         if source is None:
             raise GachaError("NOT_FOUND", "原图不存在。")
         path = self._source_path(source)
+        try:
+            return source, path, self._check_image_file(path, source, display)
+        except FileNotFoundError as exc:
+            raise GachaError("INPUT_MISSING", "原图文件缺失。", source_id=source_id) from exc
+
+    async def source_image(self, request: web.Request):
+        source, path, _ = await self._run_image_io(self._source_image_info, request.match_info["source_id"])
         return web.FileResponse(
             path,
             headers={
                 "Content-Type": self._mime_for(source.get("image_format")),
-                "Cache-Control": "private, max-age=300",
+                "Cache-Control": "private, no-cache",
             },
         )
 
+    @staticmethod
+    def _preview_edge(request):
+        value = request.query.get("edge", "960")
+        if value not in {str(edge) for edge in PREVIEW_EDGES}:
+            raise GachaError("BAD_REQUEST", "预览边长只能为 640、960 或 1280。")
+        return int(value)
+
+    async def _display(self, request, row, asset, edge, interest, *, output=False):
+        try:
+            tag = f'"{asset.identity}-{edge}"'
+            headers = {"Content-Type": "image/jpeg", "Cache-Control": "private, no-cache", "ETag": tag}
+            tags = request.if_none_match or ()
+            matched = any(etag.value in ("*", tag[1:-1]) for etag in tags)
+            data = None if matched else await self._images.get(asset, edge, interest)
+        except FileNotFoundError:
+            if output:
+                await self._run_image_io(self._assert_output_retained, row["id"])
+                await self._run_sync(
+                    self.repo.update_output_health, row["id"], OutputHealth.MISSING, "结果文件在保存后丢失",
+                    observed=(row["rel_path"], row["health"]),
+                )
+                raise GachaError("OUTPUT_MISSING", "结果文件缺失。", output_id=row["id"])
+            raise GachaError("INPUT_MISSING", "原图文件缺失。", source_id=row["id"])
+        if output:
+            await self._run_image_io(self._assert_output_retained, row["id"])
+        return web.Response(status=304 if matched else 200, body=data, headers=headers)
+
     async def source_thumbnail(self, request: web.Request):
-        source = self.repo.get_source(request.match_info["source_id"])
-        if source is None:
-            raise GachaError("NOT_FOUND", "原图不存在。")
-        path = self._source_path(source)
-        cache = os.path.join(self.service.paths.thumbnails_root, "sources", f"{source['id']}.jpg")
-        return await self._serve_thumbnail(path, cache)
+        interest = self._images.interest(request, THUMBNAIL)
+        source, _, asset = await self._run_image_io(self._source_image_info, request.match_info["source_id"], True)
+        return await self._display(request, source, asset, int(self.service.settings.thumbnail_edge), interest)
 
     async def source_preview(self, request: web.Request):
-        source = self.repo.get_source(request.match_info["source_id"])
-        if source is None:
-            raise GachaError("NOT_FOUND", "原图不存在。")
-        path = self._source_path(source)
-        info = os.stat(path)
-        return await self._serve_preview(
-            request, path, (source["id"], source["sha256"], info.st_mtime_ns, info.st_size), max_age=300,
-        )
+        edge = self._preview_edge(request)
+        interest = self._images.interest(request, CURRENT)
+        source, _, asset = await self._run_image_io(self._source_image_info, request.match_info["source_id"], True)
+        return await self._display(request, source, asset, edge, interest)
 
-    def _retained_output(self, output_id):
-        output = self.repo.get_output(output_id)
+    def _output_image_info(self, output_id):
+        with self.repo.db.read_snapshot() as conn:
+            output = self.repo.image_output(output_id, conn=conn)
         if output is None:
             raise GachaError("NOT_FOUND", "输出不存在。")
-        self._assert_output_retained(output["id"])
+        self._require_retained(output_id, output["retention_state"])
         if output["health"] in (OutputHealth.MISSING, OutputHealth.CORRUPT):
             raise GachaError("OUTPUT_MISSING", "结果文件不可用。", output_id=output["id"])
+        return output
+
+    def _locate_output(self, output_id, display):
+        output = self._output_image_info(output_id)
         try:
             path = self._output_path(output)
+            asset = self._check_image_file(path, output, display)
+        except FileNotFoundError:
+            error = GachaError("OUTPUT_MISSING", "结果文件缺失。", output_id=output_id)
+            return output, None, None, error
         except GachaError as exc:
-            if exc.code in ("OUTPUT_MISSING", "OUTPUT_CORRUPT"):
-                self.repo.update_output_health(output["id"], OutputHealth.MISSING, "结果文件在保存后丢失")
-            raise
-        return output, path
+            if exc.code not in ("OUTPUT_MISSING", "OUTPUT_CORRUPT"):
+                raise
+            return output, None, None, exc
+        return output, path, asset, None
+
+    async def _retained_output(self, output_id, display=False):
+        output, path, asset, error = await self._run_image_io(self._locate_output, output_id, display)
+        if error is not None:
+            await self._run_image_io(self._assert_output_retained, output_id)
+            await self._run_sync(
+                self.repo.update_output_health, output_id, OutputHealth.MISSING, "结果文件在保存后丢失",
+                observed=(output["rel_path"], output["health"]),
+            )
+            raise error
+        return output, path, asset
 
     async def output_image(self, request: web.Request):
-        _, path = self._retained_output(request.match_info["output_id"])
+        _, path, _ = await self._retained_output(request.match_info["output_id"])
         return web.FileResponse(
             path,
             headers={
                 "Content-Type": "image/png",
-                "Cache-Control": "private, max-age=31536000, immutable",
+                "Cache-Control": "private, no-cache",
             },
         )
 
     async def output_thumbnail(self, request: web.Request):
-        output, path = self._retained_output(request.match_info["output_id"])
-        cache = os.path.join(
-            self.service.paths.thumbnails_root, "outputs", f"{output['sha256'][:32]}.jpg"
-        )
-        return await self._serve_thumbnail(path, cache)
+        interest = self._images.interest(request, THUMBNAIL)
+        output, _, asset = await self._retained_output(request.match_info["output_id"], True)
+        return await self._display(request, output, asset, int(self.service.settings.thumbnail_edge), interest, output=True)
 
     async def output_preview(self, request: web.Request):
-        output, path = self._retained_output(request.match_info["output_id"])
-        response = await self._serve_preview(request, path, (output["sha256"],), max_age=3600)
-        self._assert_output_retained(output["id"])
-        return response
-
-    async def _serve_preview(self, request, path, identity, *, max_age):
-        edge = request.query.get("edge", "960")
-        if edge not in {str(value) for value in PREVIEW_EDGES}:
-            raise GachaError("BAD_REQUEST", "预览边长只能为 640、960 或 1280。")
-        key = (*identity, edge)
-        data = self._preview_cache.get(key)
-        if data is not None:
-            self._preview_cache.move_to_end(key)
-        else:
-            task = self._preview_pending.get(key)
-            if task is None:
-                if len(self._preview_pending) >= PREVIEW_MAX_PENDING:
-                    raise GachaError("SERVICE_NOT_READY", "预览生成繁忙，请重试。", retryable=True)
-                task = asyncio.create_task(self._encode_preview(path, key, int(edge)))
-                # A client can leave while a shared encode is still running.
-                task.add_done_callback(lambda finished: None if finished.cancelled() else finished.exception())
-                self._preview_pending[key] = task
-            data = await asyncio.shield(task)
-        return web.Response(
-            body=data, headers={"Content-Type": "image/jpeg", "Cache-Control": f"private, max-age={max_age}"},
-        )
-
-    async def _encode_preview(self, path, key, edge):
-        from .images import resized_jpeg
-
-        try:
-            async with self._preview_workers:
-                data = await self._run_sync(resized_jpeg, path, edge=edge)
-            if len(data) <= PREVIEW_MAX_BYTES:
-                self._preview_cache[key] = data
-                self._preview_bytes += len(data)
-                while len(self._preview_cache) > PREVIEW_MAX_ITEMS or self._preview_bytes > PREVIEW_MAX_BYTES:
-                    _, evicted = self._preview_cache.popitem(last=False)
-                    self._preview_bytes -= len(evicted)
-            return data
-        finally:
-            self._preview_pending.pop(key, None)
+        edge = self._preview_edge(request)
+        interest = self._images.interest(request, CURRENT)
+        output, _, asset = await self._retained_output(request.match_info["output_id"], True)
+        return await self._display(request, output, asset, edge, interest, output=True)
 
     def _assert_output_retained(self, output_id: str) -> None:
-        retention = self.repo.get_retention(output_id)
-        state = (retention or {}).get("state") or "RETAINED"
+        with self.repo.db.read_snapshot() as conn:
+            retention = self.repo.get_retention(output_id, conn=conn)
+        self._require_retained(output_id, (retention or {}).get("state") or "RETAINED")
+
+    @staticmethod
+    def _require_retained(output_id: str, state: str) -> None:
         if state == "PURGED":
             raise GachaError(
                 "OUTPUT_PURGED",
@@ -811,32 +868,6 @@ class Api:
                 retryable=True,
                 details={"output_id": output_id, "retention_state": state},
             )
-
-    async def _serve_thumbnail(self, source: str, cache: str):
-        from .images import make_thumbnail
-
-        if not os.path.isfile(cache):
-            await self._run_sync(
-                make_thumbnail, source, cache, edge=int(self.service.settings.thumbnail_edge)
-            )
-        try:
-            with open(cache, "rb") as handle:
-                data = handle.read()
-        except FileNotFoundError:
-            # Cache clear raced this request: regenerate once and serve the
-            # bytes from memory so a second unlink cannot turn it into a 500.
-            await self._run_sync(
-                make_thumbnail, source, cache, edge=int(self.service.settings.thumbnail_edge)
-            )
-            with open(cache, "rb") as handle:
-                data = handle.read()
-        return web.Response(
-            body=data,
-            headers={
-                "Content-Type": "image/jpeg",
-                "Cache-Control": "private, max-age=31536000, immutable",
-            },
-        )
 
     @staticmethod
     def _mime_for(fmt: Optional[str]) -> str:
@@ -946,7 +977,7 @@ class Api:
         job_id = request.query.get("job_id")
         limit = int(request.query.get("limit", "200"))
         items = await self._run_sync(self.repo.list_events, after=after, job_id=job_id, limit=limit)
-        return {"items": items, "last_seq": await self._run_sync(self.repo.last_event_seq)}
+        return {"items": items, "last_seq": await self._run_sync(self._last_event_seq)}
 
     # ------------------------------------------------------------ backups
     async def list_backups(self, request: web.Request):
@@ -956,13 +987,17 @@ class Api:
         return await self._run_sync(self.service.create_backup, "manual")
 
     async def restore_backup(self, request: web.Request):
-        return await self._run_sync(self.service.restore_backup, request.match_info["backup_id"])
+        self._images.invalidate()
+        result = await self._run_sync(self.service.restore_backup, request.match_info["backup_id"])
+        self._images.invalidate()
+        return result
 
     async def storage(self, request: web.Request):
         return await self._run_sync(self.service.storage_summary)
 
     async def clear_cache(self, request: web.Request):
-        return await self._run_sync(self.service.clear_thumbnail_cache)
+        self._images.invalidate()
+        return await self._run_sync(self._images.clear_disk, self.service.clear_thumbnail_cache)
 
     # ------------------------------------------------------------ cleanup
     def _require_cleanup(self):
@@ -1056,9 +1091,16 @@ class Api:
         return await self._run_sync(cleanup.get, result["id"]), 202
 
     # -------------------------------------------------------- idempotency
+    def _claim_idempotency(self, scope: str, key: str, request_hash: str):
+        with self.repo.db.tx():
+            existing = self.repo.get_idempotency(scope, key)
+            if existing is None:
+                self.repo.begin_idempotency(scope, key, request_hash)
+        return existing
+
     async def _idempotent(self, scope: str, key: str, body: Any, fn):
         request_hash = _request_hash(body)
-        existing = self.repo.get_idempotency(scope, key)
+        existing = await self._run_sync(self._claim_idempotency, scope, key, request_hash)
         if existing is not None:
             if existing["request_hash"] != request_hash:
                 raise GachaError(
@@ -1079,31 +1121,26 @@ class Api:
                     "该请求此前失败，请使用新的 Idempotency-Key 重试。",
                     details={"scope": scope},
                 )
-        else:
-            try:
-                self.repo.begin_idempotency(scope, key, request_hash)
-            except GachaError as exc:
-                raise exc
         try:
             result = await fn()
         except GachaError as exc:
             try:
                 if 400 <= int(exc.http_status) < 500:
                     # Validation/idempotency failures must not consume a key.
-                    self.repo.delete_idempotency(scope, key)
+                    await self._run_sync(self.repo.delete_idempotency, scope, key)
                 else:
-                    self.repo.fail_idempotency(scope, key)
+                    await self._run_sync(self.repo.fail_idempotency, scope, key)
             except Exception:
                 pass
             raise
         except Exception:
             try:
-                self.repo.fail_idempotency(scope, key)
+                await self._run_sync(self.repo.fail_idempotency, scope, key)
             except Exception:
                 pass
             raise
         entity_id = None
         if isinstance(result, dict):
             entity_id = result.get("id") or result.get("block_id") or result.get("export_id")
-        self.repo.complete_idempotency(scope, key, response=result, http_status=200, entity_id=entity_id)
+        await self._run_sync(self.repo.complete_idempotency, scope, key, response=result, http_status=200, entity_id=entity_id)
         return result

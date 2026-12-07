@@ -33,6 +33,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Optional
 
 from . import storage
+from .display_images import DISPLAY_CACHE_DIR
 from .errors import GachaError, not_found
 from .repository import RETENTION_AVAILABLE, RETENTION_STATE_SQL
 from .states import (
@@ -63,7 +64,7 @@ from .util import (
 JOURNAL_SCHEMA = 1
 PREVIEW_TTL_SECONDS = 15 * 60
 IDENTITY_NAME = "storage-identity.json"
-THUMBNAIL_DIRS = ("sources", "outputs")
+THUMBNAIL_DIRS = ("sources", "outputs", DISPLAY_CACHE_DIR)
 
 # Activity that means the job is not safely quiescent for a destructive
 # cleanup.  COMPLETED/STOPPED is required in addition to these facts.

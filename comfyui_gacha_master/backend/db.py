@@ -1,7 +1,7 @@
 """Serialized SQLite access.
 
-All reads and writes go through one connection guarded by a process-wide lock;
-short ``BEGIN IMMEDIATE`` transactions provide cross-process serialization.
+Writes use one locked connection and short ``BEGIN IMMEDIATE`` transactions.
+Independent reads can take a short, committed snapshot on a read-only connection.
 File copying, hashing and network waits are never performed while holding a
 write transaction.  Fatal database errors latch a flag that stops scheduling.
 """
@@ -12,7 +12,9 @@ import os
 import sqlite3
 import tempfile
 import threading
+import time
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional, Sequence
 
 from .errors import GachaError
@@ -27,13 +29,19 @@ class Database:
         self._lock = threading.RLock()
         self._conn: Optional[sqlite3.Connection] = None
         self._tx_depth = 0
+        self._readers = threading.Condition()
+        self._read_pool: list[sqlite3.Connection] = []
+        self._active_readers = 0
+        self._accept_reads = False
+        self._pause_reads = 0
+        self._last_optimize = 0.0
         self._fatal_code: Optional[str] = None
         self._fatal_message: Optional[str] = None
         self.schema_version = 0
         self.pragmas: dict[str, Any] = {}
 
     # ---------------------------------------------------------------- open
-    def open(self) -> None:
+    def open(self, *, restored: bool = False) -> None:
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         conn = sqlite3.connect(
             self.path,
@@ -55,6 +63,10 @@ class Database:
                 self._backup_before_migration(conn)
             apply_migrations(conn, utc_now())
             self.schema_version = current_schema_version(conn)
+            if restored:
+                self._last_optimize = 0.0
+                conn.execute("UPDATE runtime_meta SET value=lower(hex(randomblob(16))), updated_at=? "
+                             "WHERE key='review_storage_epoch'", (utc_now(),))
             conn.execute(f"PRAGMA user_version={int(self.schema_version)}")
             self.pragmas = {
                 "journal_mode": str(conn.execute("PRAGMA journal_mode").fetchone()[0]),
@@ -76,6 +88,8 @@ class Database:
                     "数据库 schema 比当前插件代码更新，拒绝写入。",
                     details={"db_schema": self.schema_version, "code_schema": SCHEMA_VERSION},
                 )
+            with self._readers:
+                self._accept_reads = True
         except RuntimeError as exc:
             # Newer schema or a migration guard.  Never write to a database we
             # do not understand.
@@ -219,6 +233,69 @@ class Database:
         with self._lock:
             yield conn
 
+    @contextmanager
+    def read_snapshot(self) -> Iterator[sqlite3.Connection]:
+        """Lease a committed SQLite snapshot without taking the writer lock."""
+        with self._readers:
+            self._readers.wait_for(lambda: self._pause_reads or not self._accept_reads or self._active_readers < 6)
+            self._require_conn()
+            if not self._accept_reads or self._pause_reads:
+                raise GachaError("SERVICE_NOT_READY", "数据库正在切换。", retryable=True)
+            reader = self._read_pool.pop() if self._read_pool else None
+            self._active_readers += 1
+        reusable = False
+        try:
+            if reader is None:
+                reader = sqlite3.connect(
+                    Path(self.path).as_uri() + "?mode=ro", uri=True,
+                    timeout=self.busy_timeout / 1000.0, isolation_level=None, check_same_thread=False,
+                )
+                reader.row_factory = sqlite3.Row
+                reader.execute("PRAGMA query_only=ON")
+            reader.execute("BEGIN")
+            try:
+                yield reader
+            finally:
+                reader.execute("ROLLBACK")
+                reusable = True
+        except sqlite3.Error as exc:
+            raise self._classify(exc)
+        finally:
+            with self._readers:
+                if reader is not None:
+                    if reusable and self._accept_reads:
+                        self._read_pool.append(reader)
+                    else:
+                        reader.close()
+                self._active_readers -= 1
+                self._readers.notify_all()
+
+    @contextmanager
+    def suspend_snapshots(self):
+        with self._readers:
+            self._pause_reads += 1
+            self._readers.notify_all()
+            self._readers.wait_for(lambda: self._active_readers == 0)
+        try:
+            yield
+        finally:
+            with self._readers:
+                self._pause_reads -= 1
+                self._readers.notify_all()
+
+    def optimize(self) -> None:
+        """Refresh planner statistics on the sole writer when it is idle."""
+        now = time.monotonic()
+        if sqlite3.sqlite_version_info < (3, 46, 0) or (self._last_optimize and now - self._last_optimize < 86400):
+            return
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            self.execute("PRAGMA optimize=0x10002").fetchall()
+            self._last_optimize = now
+        finally:
+            self._lock.release()
+
     def query_all(self, sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
         conn = self._require_conn()
         with self._lock:
@@ -287,6 +364,13 @@ class Database:
 
     # --------------------------------------------------------------- close
     def close(self) -> None:
+        with self._readers:
+            self._accept_reads = False
+            self._readers.notify_all()
+            self._readers.wait_for(lambda: self._active_readers == 0)
+            for reader in self._read_pool:
+                reader.close()
+            self._read_pool.clear()
         with self._lock:
             if self._conn is not None:
                 try:

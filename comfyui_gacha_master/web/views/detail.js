@@ -193,14 +193,12 @@ export function mountDetail(container, ctx, jobId) {
 
   const selection = new SelectionController({
     api: ctx.api,
+    jobId,
     notify: ctx.notify,
     onChange: (event) => {
       const card = activeCards.get(event.outputId);
       if (card) updateOutputCard(card, event.output);
-      if (event.state === "saved") {
-        loadJob();
-        scheduleSourcesRefresh();
-      } else if (event.state === "failed" && !event.conflict) {
+      if (!reviewWorkspace && (event.state === "saved" || (event.state === "failed" && !event.conflict))) {
         scheduleSourcesRefresh();
       }
     },
@@ -840,9 +838,13 @@ export function mountDetail(container, ctx, jobId) {
 
   async function loadReviewEntry() {
     try {
-      const payload = await ctx.api.reviewSession(jobId);
+      const payload = await ctx.api.reviewSession(jobId, {
+        sessionVersion: reviewEntry?.session?.version, dataVersion: reviewEntry?.data_version,
+        storageEpoch: reviewEntry?.storage_epoch,
+      });
       if (destroyed) return;
-      reviewEntry = payload;
+      if (!payload.unchanged) reviewEntry = payload;
+      selection.storageEpoch = reviewEntry?.storage_epoch;
       reviewEntryError = null;
     } catch (error) {
       if (destroyed) return;
@@ -1132,7 +1134,7 @@ export function mountDetail(container, ctx, jobId) {
       card.img.addEventListener("contextmenu", (event) => {
         event.preventDefault();
         event.stopPropagation();
-        if (!card.output || selection.isPending(card.output.id) || card.output.health !== "VERIFIED") return;
+        if (!card.output || card.output.health !== "VERIFIED") return;
         selection.toggle(card.output);
       });
     } else {
@@ -1154,6 +1156,7 @@ export function mountDetail(container, ctx, jobId) {
     const pager = activePager;
     if (!pager) return;
     const items = pager.items;
+    selection.resume(items);
     const signature = `${pager.currentIndex}:${items.map((item) => item.id).join(",")}`;
     const changedPage = signature !== resultsSignature;
     const toolbar = ensureToolbar(host);
@@ -1227,7 +1230,7 @@ export function mountDetail(container, ctx, jobId) {
     card.node.classList.toggle("purged", unavailable);
     card.star.textContent = output.selected ? "★" : "☆";
     card.star.classList.toggle("on", Boolean(output.selected));
-    card.star.disabled = pending || output.health !== "VERIFIED" || (unavailable && !output.selected);
+    card.star.disabled = output.health !== "VERIFIED" || (unavailable && !output.selected);
     card.state.textContent = pending ? "保存中…" : "";
     card.star.title = unavailable
       ? "结果图片已清理，不能入选"

@@ -195,8 +195,8 @@ class Service:
         self.review = ReviewManager(self)
 
     # ------------------------------------------------------------- helpers
-    def _job_or_404(self, job_id: str) -> dict[str, Any]:
-        job = self.repo.get_job(job_id)
+    def _job_or_404(self, job_id: str, *, conn=None) -> dict[str, Any]:
+        job = self.repo.get_job(job_id, conn=conn)
         if job is None:
             raise not_found("任务不存在。", job_id=job_id)
         return job
@@ -1110,9 +1110,24 @@ class Service:
     # ---------------------------------------------------------- selection
     def set_selection(
         self, output_id: str, selected: bool, *, expected_version: Optional[int] = None,
-        review_group: bool = False,
+        review_group: bool = False, action_id: Optional[str] = None, storage_epoch: Optional[str] = None,
     ) -> dict[str, Any]:
         with self.write_lock, self.db.tx() as conn:
+            if storage_epoch is not None:
+                epoch, _ = self.repo.review_change("", conn)
+                if epoch != storage_epoch:
+                    raise conflict("数据库已恢复，请重新读取入选状态。")
+            if action_id is not None:
+                scope, action_id = self.repo.idempotency_scope(f"selection:{output_id}", action_id)
+                request_hash = sha256_text(canonical_json({
+                    "selected": selected, "expected_version": expected_version, "review_group": review_group,
+                }))
+                receipt = self.repo.get_idempotency(scope, action_id)
+                if receipt:
+                    if receipt["request_hash"] != request_hash:
+                        raise GachaError("IDEMPOTENCY_CONFLICT", "同一操作 ID 对应不同的候选勾选。")
+                    return {**json.loads(receipt["response_json"]), "idempotent": True}
+                self.repo.begin_idempotency(scope, action_id, request_hash)
             output = self.repo.get_output(output_id)
             if output is None:
                 raise not_found("输出不存在。", output_id=output_id)
@@ -1163,7 +1178,11 @@ class Service:
                     "SELECT d.source_id FROM draws d JOIN attempts a ON a.draw_id=d.id WHERE a.id=?",
                     (output["attempt_id"],),
                 ).fetchone()[0]
-                response["group"] = self.review.source_state(source_id, compact=True)
+                response["group"] = self.review.source_state(source_id, compact=True, conn=conn)
+            if action_id is not None:
+                self.repo.complete_idempotency(
+                    scope, action_id, response=response, http_status=200, entity_id=output_id,
+                )
             return response
 
     def mark_viewed(self, output_id: str) -> dict[str, Any]:
@@ -1289,11 +1308,12 @@ class Service:
         direction: str = "forward",
         offset: Optional[int] = None,
         review_view: str = "all",
+        conn=None,
     ) -> dict[str, Any]:
         if review_view not in REVIEW_OUTPUT_VIEWS:
             raise GachaError("BAD_REQUEST", "结果查看范围无效。")
-        with self.db.read():
-            source = self.repo.get_source(source_id)
+        with (self.db.read_snapshot() if conn is None else nullcontext(conn)) as reader:
+            source = self.repo.get_source(source_id, conn=reader)
             if source is None:
                 raise not_found("原图不存在。", source_id=source_id)
             if direction not in {"forward", "backward"}:
@@ -1309,11 +1329,11 @@ class Service:
                 cursor_out_no=cursor_out_no,
                 direction=direction,
                 review_view=review_view,
-                offset=None if offset is None else int(offset),
+                offset=None if offset is None else int(offset), conn=reader,
             )
             items = [output_dto(row) for row in rows]
             min_cursor, max_cursor = self.repo.output_cursor_bounds(
-                source_id, include_unhealthy=include_unhealthy, review_view=review_view
+                source_id, include_unhealthy=include_unhealthy, review_view=review_view, conn=reader,
             )
             next_cursor = prev_cursor = None
             if rows:
@@ -1324,7 +1344,7 @@ class Service:
                 if max_cursor is not None and last < max_cursor:
                     next_cursor = {"draw_no": last[0], "out_no": last[1]}
             total = self.repo.count_outputs_for_source(
-                source_id, include_unhealthy=include_unhealthy, review_view=review_view
+                source_id, include_unhealthy=include_unhealthy, review_view=review_view, conn=reader,
             )
             if offset is not None:
                 actual_offset = int(offset)
@@ -1334,7 +1354,7 @@ class Service:
                     draw_no=int(rows[0]["draw_no"]),
                     out_no=int(rows[0]["out_no"]),
                     include_unhealthy=include_unhealthy,
-                    review_view=review_view,
+                    review_view=review_view, conn=reader,
                 )
             else:
                 actual_offset = 0
@@ -1346,7 +1366,7 @@ class Service:
                 "page_size": page_size,
                 "offset": actual_offset,
                 "total": total,
-                "event_seq": self.repo.last_event_seq(),
+                "event_seq": self.repo.last_event_seq(conn=reader),
             }
 
     def output_states(self, source_id: str, output_ids: Sequence[str]) -> dict[str, Any]:
@@ -1397,7 +1417,7 @@ class Service:
         return self.backups.list_backups()
 
     def restore_backup(self, backup_id: str) -> dict[str, Any]:
-        with self.write_lock:
+        with self.write_lock, self.db.suspend_snapshots():
             self.repo.assert_maintenance_free()
             slot = self.repo.get_slot()
             if slot.get("attempt_id"):

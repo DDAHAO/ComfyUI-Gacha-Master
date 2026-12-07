@@ -5,7 +5,7 @@
 // when the element is near the viewport and at most MAX_CONCURRENT images are
 // in flight.  Releasing a node clears its observer and src reference.
 
-export const MAX_CONCURRENT_IMAGES = 8;
+export const MAX_CONCURRENT_IMAGES = 4;
 
 export class LazyImageLoader {
   constructor({ maxConcurrent = MAX_CONCURRENT_IMAGES, rootMargin = "200px" } = {}) {
@@ -102,6 +102,7 @@ export class LazyImageLoader {
       img,
       url,
       started: false,
+      active: false,
       settled: false,
       released: false,
       onLoad: options.onLoad || null,
@@ -120,7 +121,7 @@ export class LazyImageLoader {
     img.__gachaLazyBound = true;
     img.addEventListener("load", () => {
       const data = this._entries.get(img);
-      if (!data || data.released || data.settled) return;
+      if (!data || data.released || data.settled || !data.active) return;
       this.stats.loaded += 1;
       data.settled = true;
       this.active = Math.max(0, this.active - 1);
@@ -129,7 +130,7 @@ export class LazyImageLoader {
     });
     img.addEventListener("error", () => {
       const data = this._entries.get(img);
-      if (!data || data.released || data.settled) return;
+      if (!data || data.released || data.settled || !data.active) return;
       this.stats.failed += 1;
       data.settled = true;
       this.active = Math.max(0, this.active - 1);
@@ -150,6 +151,7 @@ export class LazyImageLoader {
     while (this.active < this.maxConcurrent && this.queue.length) {
       const data = this.queue.shift();
       if (!data || data.released || data.settled) continue;
+      data.active = true;
       this.active += 1;
       this.peak = Math.max(this.peak, this.active);
       this.stats.requested += 1;
@@ -165,7 +167,7 @@ export class LazyImageLoader {
       data.released = true;
       if (!data.settled) {
         this.stats.cancelled += 1;
-        if (data.started) {
+        if (data.active) {
           this.active = Math.max(0, this.active - 1);
         }
         data.settled = true;

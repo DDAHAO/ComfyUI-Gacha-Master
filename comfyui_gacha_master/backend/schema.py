@@ -12,7 +12,7 @@ import hashlib
 import sqlite3
 from typing import Iterable
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -683,7 +683,60 @@ ALTER TABLE cleanup_runs ADD COLUMN review_scope TEXT NOT NULL DEFAULT 'selected
     CHECK (review_scope IN ('selected','skipped'));
 """
 
-SCHEMA_SCRIPTS: dict[int, str] = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3, 4: SCHEMA_V4, 5: SCHEMA_V5}
+def _review_revision_triggers() -> str:
+    # One revision changes in the same transaction as the facts read by review.
+    # Cascading job deletion also removes its revision row.
+    output_job = (
+        "SELECT d.job_id FROM outputs o JOIN attempts a ON a.id=o.attempt_id "
+        "JOIN draws d ON d.id=a.draw_id WHERE o.id={row}.output_id"
+    )
+    records = (
+        ("sources", "source_order status result_revision selection_version sha256 original_path snapshot_path", "SELECT {row}.job_id AS job_id"),
+        ("draws", "status accepted_attempt_id review_revision", "SELECT {row}.job_id AS job_id"),
+        ("blocks", "kind", "SELECT {row}.job_id AS job_id"),
+        ("attempts", "status", "SELECT job_id FROM draws WHERE id={row}.draw_id AND accepted_attempt_id={row}.id"),
+        ("outputs", "health", "SELECT d.job_id FROM draws d JOIN attempts a ON a.draw_id=d.id WHERE a.id={row}.attempt_id"),
+        ("selections", "selected viewed_at", output_job),
+        ("output_retention", "state purged_at cleanup_id", output_job),
+        ("source_reviews", "decision reason confirmed_at selection_version", "SELECT job_id FROM sources WHERE id={row}.source_id"),
+        ("source_review_state", "review_id seen_revision deferred version", "SELECT job_id FROM sources WHERE id={row}.source_id"),
+        ("jobs", "plan_version", "SELECT {row}.id AS job_id"),
+    )
+    statements = []
+    for table, columns, job in records:
+        fields = columns.split()
+        for operation in ("INSERT", "UPDATE", "DELETE") if table != "jobs" else ("UPDATE",):
+            row = "OLD" if operation == "DELETE" else "NEW"
+            update = f" OF {', '.join(fields)}" if operation == "UPDATE" else ""
+            when = " WHEN " + " OR ".join(f"OLD.{key} IS NOT NEW.{key}" for key in fields) if update else ""
+            statements.append(f"""
+                CREATE TRIGGER review_revision_{table}_{operation.lower()}
+                AFTER {operation}{update} ON {table}{when}
+                BEGIN
+                    INSERT INTO job_review_revisions(job_id, revision)
+                    SELECT job_id, 1 FROM ({job.format(row=row)}) WHERE job_id IS NOT NULL
+                    ON CONFLICT(job_id) DO UPDATE SET revision=revision+1;
+                END;
+            """)
+    return "\n".join(statements)
+
+
+SCHEMA_V6 = """
+ALTER TABLE review_sessions ADD COLUMN position_op_id TEXT;
+ALTER TABLE review_sessions ADD COLUMN position_op_hash TEXT;
+ALTER TABLE review_sessions ADD COLUMN position_op_version INTEGER;
+CREATE TABLE job_review_revisions (
+    job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL CHECK (revision>0)
+);
+INSERT INTO runtime_meta(key,value,updated_at)
+VALUES('review_storage_epoch',lower(hex(randomblob(16))),strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+""" + _review_revision_triggers()
+
+
+SCHEMA_SCRIPTS: dict[int, str] = {
+    1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3, 4: SCHEMA_V4, 5: SCHEMA_V5, 6: SCHEMA_V6,
+}
 
 
 def schema_checksum(version: int = 1) -> str:

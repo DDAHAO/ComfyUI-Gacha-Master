@@ -235,7 +235,7 @@ class BackupManager:
                     pass
                 self.db.open()
                 raise GachaError("INTERNAL_ERROR", "恢复备份失败，已尝试还原原数据库。", details={"error": str(exc)})
-            self.db.open()
+            self.db.open(restored=True)
             self.repository.append_event(
                 job_id=None,
                 entity_type="BACKUP",

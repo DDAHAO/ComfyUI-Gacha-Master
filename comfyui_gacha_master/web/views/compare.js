@@ -1,30 +1,12 @@
 import { badge, button, clear, h, isTopModal, modal } from "../dom.js";
 import { createImageCompare } from "../components/image_compare.js";
+import { DisplayImageLoader, openOriginalImage, windowPreview } from "../components/display_image.js";
 import { attachTooltip } from "../components/tooltip.js";
 
 function outputLabel(output) {
   return `DRAW-${String(output.draw_no ?? 0).padStart(6, "0")} / ATTEMPT-${String(output.attempt_no ?? 0).padStart(3, "0")} / OUT-${String(output.out_no ?? 0).padStart(4, "0")}`;
 }
 
-function retryUrl(url, attempt) {
-  if (!attempt) return url;
-  try {
-    const parsed = new URL(url, window.location.href);
-    parsed.searchParams.set("gm_retry", String(attempt));
-    return parsed.toString();
-  } catch {
-    return `${url}${url.includes("?") ? "&" : "?"}gm_retry=${attempt}`;
-  }
-}
-
-/**
- * Compare modal bound to the same ResultPager the detail view uses.
- *
- * It never keeps a private copy of the result list: page changes, cache
- * eviction and selection state all flow through the pager.  Only two high-res
- * images are referenced (plus the slider component's two), and closing the
- * dialog releases all of them.
- */
 export function openCompare(ctx, {
   source, pager, index = 0, includeUnhealthy = false, selection,
 } = {}) {
@@ -40,11 +22,12 @@ export function openCompare(ctx, {
   let sliderError = null;
   let compare = null;
   let lastSelectionEvent = null;
-  let needsSliderReload = false;
   let moving = false;
   const viewedIds = new Set();
   const viewedController = new AbortController();
-  const sourceUrl = ctx.api.imageUrl(source.image_url || `/sources/${source.id}/image`);
+  const imageLoader = new DisplayImageLoader();
+  let originalDialog = null;
+  const sourceUrl = () => windowPreview(ctx.api, "sources", source, mode);
   const cleanups = [() => viewedController.abort()];
 
   const dialog = modal({
@@ -64,7 +47,7 @@ export function openCompare(ctx, {
   const modeBar = h("div", { class: "gm-compare-modes", role: "group", "aria-label": "比较模式" }, sideButton, sliderButton);
 
   const sourceCaption = h("div", { class: "gm-compare-caption gm-ellipsis", title: source.original_name }, source.original_name);
-  const sourceImg = h("img", { class: "gm-compare-image", src: sourceUrl, alt: source.original_name, draggable: false });
+  const sourceImg = h("img", { class: "gm-compare-image", alt: source.original_name, draggable: false });
   const sourceError = h("div", { class: "gm-image-error", hidden: true });
   const resultImg = h("img", {
     class: "gm-compare-image", alt: "生成结果", draggable: false, tabindex: "0",
@@ -89,6 +72,8 @@ export function openCompare(ctx, {
   const positionLabel = h("span", { class: "gm-compare-position" });
   const pageButton = h("button", { class: "gm-btn muted", type: "button", onclick: () => loadNextPage() }, "下一页结果");
   const selectButton = button("入选", () => toggle(), { kind: "primary" });
+  const originalSource = button("原图原尺寸", () => showOriginal("source"), { kind: "muted" });
+  const originalResult = button("结果原尺寸", () => showOriginal("result"), { kind: "muted" });
   const prevBtn = button("← 上一张", () => move(-1), { kind: "muted" });
   const nextBtn = button("下一张 →", () => move(1), { kind: "muted" });
   const helpText = h("p", { class: "gm-help gm-compare-help" },
@@ -103,37 +88,17 @@ export function openCompare(ctx, {
   );
   dialog.footer.append(
     h("div", { class: "gm-compare-nav" }, prevBtn, positionLabel, nextBtn),
-    h("div", { class: "gm-compare-actions" }, pageButton, selectButton),
+    h("div", { class: "gm-compare-actions" }, pageButton, originalSource, originalResult, selectButton),
   );
 
   const tooltipCleanups = [
-    attachTooltip(selectButton, { content: "Space 或右键结果图也可以切换入选；保存中时该图片暂时不可重复操作。" }),
+    attachTooltip(selectButton, { content: "Space 或右键结果图也可以切换入选；保存期间可以继续调整，最后一次勾选生效。" }),
     attachTooltip(sliderButton, { content: "分割线只比较当前原图与当前结果；比例不同会自动提示返回并排模式。" }),
   ];
   cleanups.push(() => tooltipCleanups.forEach((fn) => fn()));
 
-  sourceImg.addEventListener("error", () => {
-    sourceImg.hidden = true;
-    sourceError.hidden = false;
-    clear(sourceError);
-    sourceError.append(
-      h("p", null, "原图加载失败；文件身份仍保留。"),
-      button("重读原图", () => { sourceImg.hidden = false; sourceError.hidden = true; sourceImg.src = retryUrl(sourceUrl, Date.now()); }, { kind: "muted" }),
-    );
-  });
-  sourceImg.addEventListener("load", () => { sourceImg.hidden = false; sourceError.hidden = true; });
   sourceImg.addEventListener("contextmenu", (event) => event.preventDefault());
 
-  resultImg.addEventListener("error", () => {
-    resultImg.hidden = true;
-    resultError.hidden = false;
-    clear(resultError);
-    resultError.append(
-      h("p", null, "生成结果加载失败；不会用空块冒充结果。"),
-      button("重读结果", () => { resultImg.hidden = false; resultError.hidden = true; reloadResult(); }, { kind: "muted" }),
-    );
-  });
-  resultImg.addEventListener("load", () => { resultImg.hidden = false; resultError.hidden = true; });
   resultImg.addEventListener("contextmenu", (event) => {
     event.preventDefault();
     event.stopPropagation();
@@ -157,7 +122,10 @@ export function openCompare(ctx, {
       // first item on the new page instead of showing a different image.
       if (!pager.items.length) {
         clear(meta);
-        resultImg.removeAttribute("src");
+        imageLoader.release(resultImg);
+        compare?.destroy();
+        compare = null;
+        originalResult.disabled = true;
         positionLabel.textContent = "当前页没有结果";
         return;
       }
@@ -169,26 +137,48 @@ export function openCompare(ctx, {
   function currentOutput() { return pager.items[current]; }
 
   function resultUrlOf(output) {
-    return ctx.api.imageUrl(output.image_url || `/outputs/${output.id}/image`);
+    return windowPreview(ctx.api, "outputs", output, mode);
+  }
+
+  function showOriginal(side) {
+    const item = side === "source" ? source : currentOutput();
+    if (!item || originalDialog) return;
+    imageLoader.cancelPrefetch();
+    originalDialog = openOriginalImage(ctx.api, side, item,
+      side === "source" ? source.original_name : outputLabel(item), () => { originalDialog = null; });
   }
 
   function markViewed(output) {
-    if (!output || viewedIds.has(output.id)) return;
+    if (!output || !["VERIFIED", "PARTIAL"].includes(output.health) || viewedIds.has(output.id)) return;
     viewedIds.add(output.id);
     if (viewedIds.size > 2000) viewedIds.clear();
     ctx.api.viewed(output.id, { signal: viewedController.signal }).catch(() => {});
+    if (!originalDialog) {
+      const next = pager.items[current + 1];
+      if (next) imageLoader.prefetch(resultUrlOf(next));
+    }
   }
 
-  function reloadResult() {
-    const output = currentOutput();
-    if (!output) return;
-    resultImg.src = retryUrl(resultUrlOf(output), Date.now());
+  function showPreview(img, errorBox, url, side, output, retry = false) {
+    if (!retry && img.dataset.previewUrl === url) return;
+    img.hidden = true;
+    errorBox.hidden = true;
+    imageLoader.show(img, url, side, { retry }).then(() => {
+      if (closed || img.dataset.previewUrl !== url) return;
+      img.hidden = false;
+      if (output?.id === currentOutput()?.id && output) markViewed(output);
+    }).catch((error) => {
+      if (error?.name === "AbortError" || closed || img.dataset.previewUrl !== url) return;
+      errorBox.hidden = false;
+      errorBox.replaceChildren(h("p", null, error.message || "预览加载失败。"),
+        button("重试读取", () => showPreview(img, errorBox, url, side, output, true), { kind: "muted" }));
+    });
   }
 
   function render() {
     const output = currentOutput();
     if (!output) return;
-    resultImg.src = resultUrlOf(output);
+    originalResult.disabled = false;
     resultImg.alt = outputLabel(output);
     resultImg.classList.toggle("unhealthy", output.health !== "VERIFIED");
     positionLabel.textContent = `第 ${pager.currentIndex + 1} 页 · 第 ${current + 1}/${pager.items.length} 张 · 缓存 ${pager.cachedPages} 页`;
@@ -196,7 +186,6 @@ export function openCompare(ctx, {
     nextBtn.disabled = moving || (current === pager.items.length - 1 && !pager.hasNext);
     pageButton.hidden = !pager.hasNext;
     pageButton.disabled = moving || pager.loading;
-    markViewed(output);
     renderMeta();
     renderSelectButton();
     renderMode();
@@ -243,8 +232,8 @@ export function openCompare(ctx, {
     const output = currentOutput();
     if (!output) return;
     const pending = selection?.isPending(output.id);
-    selectButton.disabled = pending || output.health !== "VERIFIED";
-    selectButton.textContent = pending ? "保存中…" : output.selected ? "取消入选（Space）" : "入选（Space）";
+    selectButton.disabled = output.health !== "VERIFIED";
+    selectButton.textContent = (output.selected ? "取消入选（Space）" : "入选（Space）") + (pending ? " · 保存中" : "");
     selectButton.classList.toggle("selected", Boolean(output.selected));
     selectButton.title = output.health !== "VERIFIED" ? "异常输出不能入选" : "";
   }
@@ -257,7 +246,18 @@ export function openCompare(ctx, {
     sideGrid.hidden = mode !== "side";
     sliderHost.hidden = mode !== "slider";
     sliderNotice.hidden = mode !== "slider" || (!sliderUnavailable && !sliderError);
-    if (mode === "slider") renderSlider();
+    if (mode === "slider") {
+      renderSlider();
+    } else {
+      compare?.destroy();
+      compare = null;
+      const output = currentOutput();
+      if (!output) return;
+      const url = resultUrlOf(output);
+      if (resultImg.dataset.previewUrl !== url) imageLoader.cancelPrefetch();
+      showPreview(resultImg, resultError, url, "result", output);
+      showPreview(sourceImg, sourceError, sourceUrl(), "source");
+    }
   }
 
   function renderSlider() {
@@ -288,10 +288,10 @@ export function openCompare(ctx, {
     sliderHost.hidden = false;
     sliderNotice.hidden = true;
     if (!compare) {
-      needsSliderReload = false;
       compare = createImageCompare({
-        sourceUrl,
+        sourceUrl: sourceUrl(),
         resultUrl: resultUrlOf(output),
+        imageLoader,
         position,
         onPositionChange: (value) => { position = value; },
         onUnavailable: (reason, detail) => {
@@ -305,23 +305,24 @@ export function openCompare(ctx, {
             sliderUnavailable = "";
             sliderError = null;
             sliderNotice.hidden = true;
+            markViewed(currentOutput());
           }
         },
       });
       sliderHost.appendChild(compare.element);
     } else {
-      compare.update({ sourceUrl, resultUrl: resultUrlOf(output), position });
-      if (needsSliderReload && !compare.isReady()) {
-        needsSliderReload = false;
-        compare.retry();
-      }
+      compare.update({ sourceUrl: sourceUrl(), resultUrl: resultUrlOf(output), position });
     }
   }
 
   function setMode(nextMode) {
     if (nextMode === mode) return;
+    imageLoader.cancelPrefetch();
+    if (nextMode === "slider") {
+      imageLoader.release(sourceImg);
+      imageLoader.release(resultImg);
+    }
     mode = nextMode;
-    needsSliderReload = nextMode === "slider";
     if (nextMode === "side") {
       sliderUnavailable = "";
       sliderError = null;
@@ -402,7 +403,6 @@ export function openCompare(ctx, {
   function toggle() {
     const output = currentOutput();
     if (!output || output.health !== "VERIFIED" || !selection) return;
-    if (selection.isPending(output.id)) return;
     selection.toggle(output);
   }
 
@@ -475,9 +475,8 @@ export function openCompare(ctx, {
     for (const fn of cleanups.splice(0)) {
       try { fn(); } catch { /* ignore cleanup errors */ }
     }
-    // Drop high-res references immediately so the browser can release them.
-    sourceImg.removeAttribute("src");
-    resultImg.removeAttribute("src");
+    originalDialog?.close("parent");
+    imageLoader.destroy();
   }
 
   render();

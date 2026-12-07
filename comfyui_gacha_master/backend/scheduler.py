@@ -179,6 +179,7 @@ class Scheduler:
             return
 
         if job is None:
+            self.db.optimize()
             return
         if job["status"] == JobStatus.PAUSING or job["run_intent"] in (RunIntent.PAUSE_NOW, RunIntent.PAUSE_SAFE):
             self._settle_pause(job, reason="no in-flight attempt")

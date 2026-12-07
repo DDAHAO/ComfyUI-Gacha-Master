@@ -25,20 +25,10 @@ export function clampPosition(value) {
   return Math.max(0, Math.min(1, n));
 }
 
-function withRetry(url, retry) {
-  if (!retry) return url;
-  try {
-    const base = new URL(url, window.location.href);
-    base.searchParams.set("gm_retry", String(retry));
-    return base.toString();
-  } catch {
-    return `${url}${url.includes("?") ? "&" : "?"}gm_retry=${retry}`;
-  }
-}
-
 export function createImageCompare({
   sourceUrl,
   resultUrl,
+  imageLoader,
   sourceLabel = "原图",
   resultLabel = "生成结果",
   position = 0.5,
@@ -53,7 +43,6 @@ export function createImageCompare({
   let loadState = "loading"; // loading | ready | error | mismatch
   let dragging = false;
   let pointerId = null;
-  let retryCount = 0;
 
   const sourceImg = h("img", { class: "gm-imagecompare-img", alt: sourceLabel, draggable: false, decoding: "async" });
   const resultImg = h("img", { class: "gm-imagecompare-img", alt: resultLabel, draggable: false, decoding: "async" });
@@ -112,16 +101,13 @@ export function createImageCompare({
   }
 
   function retry() {
-    retryCount += 1;
-    startLoading();
+    startLoading(true);
   }
 
-  function startLoading() {
+  function startLoading(retry = false) {
     generation += 1;
     const token = generation;
     setStatus("loading", "正在读取两张图片…");
-    sourceImg.src = withRetry(source, retryCount);
-    resultImg.src = withRetry(result, retryCount);
     const pending = new Set(["source", "result"]);
     const failures = [];
     function settle(side, ok) {
@@ -146,8 +132,10 @@ export function createImageCompare({
       element.dataset.sourceSize = `${sw}x${sh}`;
       element.dataset.resultSize = `${rw}x${rh}`;
     }
-    sourceImg.decode().then(() => settle("source", true), () => settle("source", false));
-    resultImg.decode().then(() => settle("result", true), () => settle("result", false));
+    imageLoader.show(resultImg, result, "result", { retry })
+      .then(() => settle("result", true), () => settle("result", false));
+    imageLoader.show(sourceImg, source, "source", { retry })
+      .then(() => settle("source", true), () => settle("source", false));
   }
 
   // ------------------------------------------------------------- pointer
@@ -215,7 +203,6 @@ export function createImageCompare({
     if (nextSource !== undefined && nextSource !== source) { source = nextSource; reload = true; }
     if (nextResult !== undefined && nextResult !== result) { result = nextResult; reload = true; }
     if (reload) {
-      retryCount = 0;
       startLoading();
     }
     if (nextPosition !== undefined) setPosition(nextPosition);
@@ -229,8 +216,8 @@ export function createImageCompare({
     window.removeEventListener("pointermove", onPointerMove);
     window.removeEventListener("pointerup", onPointerUp);
     window.removeEventListener("pointercancel", onPointerUp);
-    sourceImg.removeAttribute("src");
-    resultImg.removeAttribute("src");
+    imageLoader.release(sourceImg);
+    imageLoader.release(resultImg);
     element.remove();
   }
 

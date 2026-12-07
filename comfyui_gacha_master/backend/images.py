@@ -228,25 +228,43 @@ def validate_image_file(path: str, *, max_pixels: int, max_bytes: Optional[int] 
     return validate_image_bytes(data, max_pixels=max_pixels)
 
 
-def resized_jpeg(source_path: str, *, edge: int, optimize: bool = False) -> bytes:
-    """Encode a bounded display image without writing to the original file."""
+def load_display_pixels(source, *, edge: int, max_pixels: Optional[int] = None):
+    """Decode once and retain only display-sized, oriented pixels."""
     Image, ImageOps = _require_pillow()
     try:
-        with Image.open(source_path) as image:
-            image.draft("RGB", (edge, edge))
-            image = ImageOps.exif_transpose(image)
-            if image.mode not in {"RGB", "L"}:
-                image = image.convert("RGB")
-            image.thumbnail((edge, edge), Image.Resampling.LANCZOS, reducing_gap=2.0)
-            buffer = io.BytesIO()
-            image.save(buffer, format="JPEG", quality=85, optimize=optimize)
-            return buffer.getvalue()
+        with Image.open(source) as opened:
+            if max_pixels is not None and opened.width * opened.height > max_pixels:
+                raise GachaError("PAYLOAD_TOO_LARGE", "图片像素数超过允许上限。")
+            opened.draft("RGB", (edge, edge))
+            if opened.getexif().get(274, 1) in range(2, 9):
+                ImageOps.exif_transpose(opened, in_place=True)
+            image = opened if opened.mode in {"RGB", "L"} else opened.convert("RGB")
+            image.thumbnail((edge, edge), Image.Resampling.LANCZOS, reducing_gap=1.0)
+            return image.copy() if image is opened else image
+    except GachaError:
+        raise
     except Exception as exc:
         raise GachaError(
-            "OUTPUT_CORRUPT",
-            "无法生成预览，图片文件可能已损坏。",
-            details={"path": source_path, "error": f"{type(exc).__name__}: {exc}"},
+            "OUTPUT_CORRUPT", "无法生成预览，图片文件可能已损坏。",
+            details={"error": f"{type(exc).__name__}: {exc}"},
         ) from exc
+
+
+def encode_display_jpeg(image, *, edge: int, optimize: bool = False) -> bytes:
+    Image, _ = _require_pillow()
+    if max(image.size) > edge:
+        scaled = image.copy()
+        scaled.thumbnail((edge, edge), Image.Resampling.LANCZOS, reducing_gap=2.0)
+    else:
+        scaled = image
+    buffer = io.BytesIO()
+    scaled.save(buffer, format="JPEG", quality=85, optimize=optimize)
+    return buffer.getvalue()
+
+
+def resized_jpeg(source_path: str, *, edge: int, optimize: bool = False) -> bytes:
+    """Encode a bounded display image without writing to the original file."""
+    return encode_display_jpeg(load_display_pixels(source_path, edge=edge), edge=edge, optimize=optimize)
 
 
 def make_thumbnail(source_path: str, destination_path: str, *, edge: int = 320) -> dict[str, Any]:

@@ -69,7 +69,7 @@ class SchemaMigrationTests(unittest.TestCase):
         db = Database(self.db_path)
         db.open()
         try:
-            self.assertEqual(db.schema_version, 5)
+            self.assertEqual(db.schema_version, 6)
             self.assertIn("creation_progress", db.query_one(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='creation_progress'"
             )[0])
@@ -86,13 +86,14 @@ class SchemaMigrationTests(unittest.TestCase):
             self.assertEqual(int(source["result_revision"]), 3)
             self.assertEqual(int(source["selection_version"]), 2)
             rows = db.query_all("SELECT version, checksum FROM schema_migrations ORDER BY version")
-            self.assertEqual([int(row["version"]) for row in rows], [1, 2, 3, 4, 5])
+            self.assertEqual([int(row["version"]) for row in rows], [1, 2, 3, 4, 5, 6])
             self.assertEqual(rows[0]["checksum"], schema_checksum(1))
             self.assertEqual(rows[1]["checksum"], schema_checksum(2))
             self.assertEqual(rows[2]["checksum"], schema_checksum(3))
             self.assertEqual(rows[3]["checksum"], schema_checksum(4))
             self.assertEqual(rows[4]["checksum"], schema_checksum(5))
-            self.assertEqual(current_schema_version(db._conn), 5)
+            self.assertEqual(rows[5]["checksum"], schema_checksum(6))
+            self.assertEqual(current_schema_version(db._conn), 6)
         finally:
             db.close()
 
@@ -135,7 +136,7 @@ class SchemaMigrationTests(unittest.TestCase):
                 )
             result = manager.restore("old-backup")
             self.assertEqual(result["schema_version"], 1)
-            self.assertEqual(db.schema_version, 5)
+            self.assertEqual(db.schema_version, 6)
             self.assertIsNotNone(db.query_one("SELECT id FROM jobs WHERE id='job-1'"))
             self.assertIsNotNone(
                 db.query_one("SELECT name FROM sqlite_master WHERE name='creation_progress'")
@@ -194,7 +195,7 @@ class SchemaMigrationTests(unittest.TestCase):
         db = Database(self.db_path)
         db.open()
         try:
-            self.assertEqual(db.schema_version, 5)
+            self.assertEqual(db.schema_version, 6)
         finally:
             db.close()
 
@@ -202,7 +203,7 @@ class SchemaMigrationTests(unittest.TestCase):
         db = Database(self.db_path)
         db.open()
         try:
-            self.assertEqual(db.schema_version, 5)
+            self.assertEqual(db.schema_version, 6)
             tables = {
                 row[0]
                 for row in db.query_all("SELECT name FROM sqlite_master WHERE type='table'")

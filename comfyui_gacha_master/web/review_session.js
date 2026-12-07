@@ -1,4 +1,5 @@
 import { idempotencyKey } from "./api.js";
+import { ReviewJournal } from "./review_journal.js";
 import { ResultPager, RESULT_PAGE_SIZE } from "./collections/result_pager.js";
 
 const POSITION_DELAY = 350;
@@ -27,6 +28,8 @@ export class ReviewSessionClient {
     this.save = { position: "idle", decision: "idle", at: null, message: "" };
     this.listeners = new Set();
     this.selectionFailures = new Set();
+    this.journal = new ReviewJournal(jobId);
+    this.positionJournalId = idempotencyKey();
     this.unsubscribeSelection = selection?.subscribe((event) => this._onSelection(event));
   }
 
@@ -47,13 +50,16 @@ export class ReviewSessionClient {
     return item?.id === this.currentOutputId ? item : null;
   }
   get selectedCount() { return Number(this.group?.selected || 0); }
-  get pendingSelectionCount() { return Number(this.selection?.pendingCount || 0); }
+  get pendingSelectionCount() { return this.selection?.requestsFor(this.source?.id).length || 0; }
+  get intendedSelectedCount() {
+    return Math.max(0, this.selectedCount + (this.selection?.optimisticDelta(this.source?.id) || 0));
+  }
   get newCount() { return Number(this.source?.review?.new_count || 0); }
   get canDecide() {
     return this.viewState === "ready" && !this.busy && !this.conflict && !this._decisionRetry
-      && !this._groupRefreshPending && !this.pendingSelectionCount && !this.selectionFailures.size;
+      && !this._groupRefreshPending && !this.selectionFailures.size;
   }
-  get canRetain() { return this.canDecide && !this.source?.review?.deferred && this.selectedCount > 0; }
+  get canRetain() { return this.canDecide && !this.source?.review?.deferred && this.intendedSelectedCount > 0; }
   get canSkip() { return this.canDecide && !this.source?.review?.deferred && this.group?.available > 0; }
   get canAcknowledge() {
     const review = this.source?.review;
@@ -71,7 +77,9 @@ export class ReviewSessionClient {
     try {
       let payload = await this.api.reviewSession(this.jobId);
       if (this._closed) return;
-      if (!payload.session || scope || startSourceId) {
+      payload = await this._recoverDecision(payload);
+      if (this._closed) return;
+      if (!this._decisionRetry && (!payload.session || scope || startSourceId)) {
         const nextScope = scope || (startSourceId ? "all" : "pending");
         const atBookmark = payload.session?.scope === nextScope && startSourceId
           && payload.resume?.source?.id === startSourceId
@@ -79,13 +87,14 @@ export class ReviewSessionClient {
         if (!atBookmark) {
           payload = await this.api.openReviewSession(this.jobId, {
             scope: nextScope, restart: Boolean(payload.session),
-            expected_version: payload.session?.version,
+            expected_version: payload.session?.version, storage_epoch: payload.storage_epoch,
             start_source_id: startSourceId || undefined, start_output_id: startOutputId || undefined,
           });
         }
       }
       this._apply(payload);
       await this._follow(payload.resume);
+      this._recoverPosition();
     } catch (error) {
       this._fail(error);
     }
@@ -94,15 +103,65 @@ export class ReviewSessionClient {
   _apply(payload) {
     if (this._closed) return;
     this.session = payload.session;
+    if (payload.storage_epoch) {
+      this.storageEpoch = payload.storage_epoch;
+      if (this.selection) this.selection.storageEpoch = this.storageEpoch;
+    }
+    if (payload.summary) this.summaryVersion = payload.data_version;
     this.scope = this.session?.scope || this.scope;
     this.summary = payload.summary || this.summary;
     this.resume = payload.resume || payload.next;
     this.lookahead = payload.lookahead || null;
   }
 
+  async _recoverDecision(payload) {
+    const record = this.journal.entries("decision", payload.storage_epoch)
+      .find((item) => item.sessionId === payload.session?.id);
+    if (!record) return payload;
+    try {
+      await this.api.reviewDecision(record.sessionId, record.body, record.key);
+      this.journal.remove("decision", record.journalId);
+      return await this.api.reviewSession(this.jobId);
+    } catch (error) {
+      if (isConflict(error) || (error?.status >= 400 && error.status < 500 && ![408, 429].includes(error.status))) {
+        this.journal.remove("decision", record.journalId);
+        return await this.api.reviewSession(this.jobId);
+      }
+      this._decisionRetry = record;
+      this.save.decision = "failed";
+      this.error = error;
+      return payload;
+    }
+  }
+
+  _recoverPosition() {
+    if (this._decisionRetry || this.viewState !== "ready") return;
+    const records = this.journal.entries("position", this.storageEpoch);
+    const record = records.find((item) => item.sessionId === this.session?.id && item.scope === this.scope
+      && item.position?.sourceId === this.source?.id && item.expected === this.session?.version);
+    if (!record) return;
+    const index = this.pager?.items.findIndex((item) => item.id === record.position.outputId) ?? -1;
+    if (index >= 0 && record.position.view === this.resultView) {
+      this._setCurrent(index, { persist: false });
+    }
+    this._pendingPosition = record.position;
+    this._rememberPosition(record.position);
+    for (const item of records) {
+      if (item.journalId !== this.positionJournalId && item.storedAt <= record.storedAt) {
+        this.journal.remove("position", item.journalId);
+      }
+    }
+    void this.flushPosition();
+  }
+
   async reload() {
     if (this._closed || this._decisionBusy) return false;
-    await this._settlePosition();
+    this._cancelPositionTimer();
+    if (this._positionInFlight) await this._positionInFlight;
+    if (this._decisionRetry) this.journal.remove("decision", this._decisionRetry.key);
+    this.journal.remove("position", this.positionJournalId);
+    this._pendingPosition = null;
+    this._positionRetry = null;
     this._decisionRetry = null;
     this.selectionFailures.clear();
     this.conflict = null;
@@ -116,13 +175,13 @@ export class ReviewSessionClient {
     if (this.busy || this._closed || this._decisionRetry || this.pendingSelectionCount) return false;
     this._decisionBusy = true;
     this.emit();
-    let bookmark;
+    const transition = this._takePosition();
     try {
-      bookmark = await this._settlePosition();
       if (this.conflict) return false;
       const payload = await this.api.openReviewSession(this.jobId, {
-        scope, restart: Boolean(this.session), expected_version: this.session?.version,
+        scope, restart: Boolean(this.session), ...transition.expected,
       });
+      this._finishTransition(transition);
       this._apply(payload);
       this.selectionFailures.clear();
       this.conflict = null;
@@ -130,7 +189,7 @@ export class ReviewSessionClient {
       this.save.position = "idle";
       return await this._follow(payload.resume);
     } catch (error) {
-      this._restorePosition(bookmark);
+      this._restorePosition(transition.position);
       this._writeError(error, "scope");
       return false;
     } finally {
@@ -189,6 +248,7 @@ export class ReviewSessionClient {
     warm.promise = this.api.reviewSourceState(source.id, { view, limit: RESULT_PAGE_SIZE, signal: controller.signal })
       .then((bundle) => {
         if (this._warm !== warm || this._closed) return null;
+        warm.bundle = bundle;
         this.emit("prefetch", { source: bundle.source, output: bundle.page?.items?.[0] });
         return bundle;
       }).catch(() => null);
@@ -209,7 +269,10 @@ export class ReviewSessionClient {
     try {
       let bundle;
       if (!refresh && !offset && !outputId) {
-        if (this._warm?.key === key) bundle = await this._warm.promise;
+        if (this._warm?.key === key) {
+          bundle = this._warm.bundle;
+          if (!bundle) this._dropWarm();
+        }
         if (!bundle && this._previous?.key === key) bundle = structuredClone(this._previous.bundle);
       }
       if (controller.signal.aborted || this._closed) return false;
@@ -243,6 +306,7 @@ export class ReviewSessionClient {
       const ordinal = Number.isFinite(bundle.result_offset)
         ? bundle.result_offset - (nextPager.currentOffset || 0) : restored.outputIndex || 0;
       this._setCurrent(anchored >= 0 ? anchored : ordinal, { persist: false });
+      this.selection?.resume(nextPager.items);
       this.emit("group");
       this._prepareNext();
       return true;
@@ -274,11 +338,15 @@ export class ReviewSessionClient {
     const version = this.session.version;
     const sourceId = this.source?.id;
     try {
-      const payload = await this.api.reviewSession(this.jobId);
+      const payload = await this.api.reviewSession(this.jobId, {
+        sessionVersion: version, dataVersion: this.summaryVersion, storageEpoch: this.storageEpoch,
+      });
+      if (payload.unchanged) return;
       if (this._closed || this.busy || this.session?.version !== version || sourceId !== this.source?.id
           || this._positionInFlight || this.pendingSelectionCount) return;
       this.summary = payload.summary;
-      if (payload.session?.version !== version) {
+      this.summaryVersion = payload.data_version;
+      if (payload.session?.version !== version || (payload.storage_epoch && payload.storage_epoch !== this.storageEpoch)) {
         const error = new Error("筛选进度已在其他页面更新，请读取最新进度。");
         error.status = 409;
         this._writeError(error, "session");
@@ -321,7 +389,7 @@ export class ReviewSessionClient {
     const sourceId = event.output?.source_id;
     if (sourceId && sourceId !== this.source.id) return;
     if (!sourceId && !this.pager?.items.some((item) => item.id === event.outputId)) return;
-    if (event.state === "saved") {
+    if (event.state === "saved" || event.result?.group) {
       this.selectionFailures.delete(event.outputId);
       if (this.error?.code === "SELECTION_SAVE_FAILED" || !this.selectionFailures.size) this.error = null;
       const group = event.result?.group;
@@ -355,6 +423,8 @@ export class ReviewSessionClient {
         this._groupRefreshPending = true;
         this.refreshGroupState();
       }
+    } else if (event.state === "saving") {
+      this.selectionFailures.delete(event.outputId);
     } else if (event.state === "failed") {
       this.selectionFailures.add(event.outputId);
       this.error = event.error;
@@ -368,7 +438,7 @@ export class ReviewSessionClient {
   toggleOutput(id) {
     if (this.viewState !== "ready" || this.busy || this.conflict || this._decisionRetry || this.source?.review?.deferred) return;
     const output = this.pager?.items.find((item) => item.id === id);
-    if (output && !this.selection?.isPending(id)) return this.selection?.toggle(output, { reviewGroup: true });
+    if (output) return this.selection?.toggle(output, { reviewGroup: true, sourceId: this.source.id });
   }
 
   _setCurrent(index, { persist = true } = {}) {
@@ -422,8 +492,9 @@ export class ReviewSessionClient {
   _queuePosition() {
     this._pendingPosition = {
       sourceId: this.source.id, outputId: this.currentOutputId, view: this.resultView,
-      offset: (this.pager?.currentOffset || 0) + this.currentIndex,
+      offset: (this.pager?.currentOffset || 0) + this.currentIndex, id: idempotencyKey(),
     };
+    this._rememberPosition(this._pendingPosition);
     if (!this._positionTimer && !this.conflict && !this._decisionRetry) {
       this._positionTimer = setTimeout(() => this.flushPosition(), POSITION_DELAY);
     }
@@ -434,84 +505,162 @@ export class ReviewSessionClient {
     this._positionTimer = null;
   }
 
-  async _settlePosition() {
+  _rememberPosition(position) {
+    if (!this.session) return;
+    this.journal.set("position", this.positionJournalId, {
+      epoch: this.storageEpoch, sessionId: this.session.id, scope: this.scope,
+      expected: this.session.version, position,
+    });
+  }
+
+  _takePosition() {
     this._cancelPositionTimer();
-    if (this._positionInFlight) await this._positionInFlight;
     const position = this._pendingPosition;
     this._pendingPosition = null;
-    return position;
+    const expected = {
+      expected_version: this.session?.version, expected_source_id: this.source?.id, storage_epoch: this.storageEpoch,
+    };
+    const inFlight = this._positionWrite || this._positionRetry;
+    if (inFlight && inFlight.position.sourceId === this.source?.id && inFlight.version === expected.expected_version) {
+      expected.supersedes_position_op_id = inFlight.position.id;
+      inFlight.supersessionPending = true;
+    }
+    return { position, expected, inFlight };
+  }
+
+  _finishTransition(transition) {
+    if (transition.inFlight) transition.inFlight.superseded = true;
+    this._pendingPosition = null;
+    this._positionRetry = null;
+    this.journal.remove("position", this.positionJournalId);
+    if (this.conflict?.kind === "position") this.conflict = null;
   }
 
   _restorePosition(position) {
-    if (position && !this._pendingPosition) this._pendingPosition = position;
+    if (position && !this._pendingPosition) {
+      this._pendingPosition = position;
+      this._rememberPosition(position);
+    }
   }
 
-  async flushPosition() {
+  async flushPosition({ keepalive = false } = {}) {
     this._cancelPositionTimer();
-    if (this._positionInFlight) {
+    while (this._positionInFlight) {
       await this._positionInFlight;
       if (this.save.position === "failed") return false;
     }
-    if (this.conflict || this._decisionRetry || this._decisionBusy) return false;
-    const position = this._pendingPosition;
+    if (this._closed || this.conflict || this._decisionRetry || this._decisionBusy) return false;
+    const retry = this._positionRetry;
+    const position = retry?.position || this._pendingPosition;
     if (!position || !this.session) return true;
-    this._pendingPosition = null;
+    if (this._pendingPosition?.id === position.id) this._pendingPosition = null;
     const current = this.session.current;
     if (current?.source_id === position.sourceId && current?.output_id === position.outputId
-        && current?.result_view === position.view && current?.result_offset === position.offset) return true;
+        && current?.result_view === position.view && current?.result_offset === position.offset) {
+      this.journal.remove("position", this.positionJournalId);
+      return true;
+    }
+    const write = retry || { position, version: this.session.version, superseded: false };
+    this._positionWrite = write;
     this.save.position = "saving";
     this.emit("save");
     const request = this.api.saveReviewPosition(this.session.id, {
-      expected_version: this.session.version, current_source_id: position.sourceId,
+      expected_version: write.version, current_source_id: position.sourceId,
       current_output_id: position.outputId, result_offset: position.offset, result_view: position.view,
-      scope: this.scope, lightweight: true,
-    }).then((payload) => {
+      scope: this.scope, lightweight: true, position_op_id: position.id, storage_epoch: this.storageEpoch,
+    }, { keepalive }).then((payload) => {
+      if (write.superseded || payload.session.version < this.session.version) return true;
       this.session = payload.session;
+      this._positionRetry = null;
       this.save.position = "saved";
       this.save.at = Date.now();
+      if (this._pendingPosition) {
+        this._rememberPosition(this._pendingPosition);
+        if (!this._positionTimer && !this._decisionBusy) {
+          this._positionTimer = setTimeout(() => this.flushPosition(), POSITION_DELAY);
+        }
+      } else {
+        this.journal.remove("position", this.positionJournalId);
+      }
       return true;
     }).catch((error) => {
+      if (write.superseded || this.session.version > write.version) return true;
+      if (write.supersessionPending && isConflict(error)) return false;
       this._restorePosition(position);
       this.save.position = isConflict(error) ? "conflict" : "failed";
       this.save.message = error?.message || String(error);
-      if (isConflict(error)) this.conflict = { kind: "position", error };
+      if (isConflict(error)) {
+        this._positionRetry = null;
+        this.conflict = { kind: "position", error };
+      } else {
+        this._positionRetry = write;
+      }
       return false;
     }).finally(() => {
       this._positionInFlight = null;
+      this._positionWrite = null;
       this.emit("save");
     });
     this._positionInFlight = request;
     return request;
   }
 
-  async decide(action, reason = null) {
+  decide(action, reason = null) {
     if (this.busy || this._closed || this.viewState !== "ready" || !this.session || this.conflict
-        || (this._decisionRetry && this._decisionRetry.body.decision !== action)) return false;
+        || (this._decisionRetry && this._decisionRetry.body.decision !== action)) return Promise.resolve(false);
+    const work = this._decide(action, reason);
+    this._transitionInFlight = work;
+    work.finally(() => {
+      if (this._transitionInFlight === work) this._transitionInFlight = null;
+    });
+    return work;
+  }
+
+  async _decide(action, reason) {
     this._decisionBusy = true;
-    this.save.decision = "saving";
+    this.save.decision = this.pendingSelectionCount ? "waiting_selection" : "saving";
     this.error = null;
     this.emit();
-    let position;
+    let transition;
     try {
-      await this.selection?.whenIdle();
+      await this.selection?.whenIdle(this.source.id);
       if (this.selectionFailures.size) {
         throw Object.assign(new Error("有候选勾选保存失败，请先在该图片上重试。"), { code: "SELECTION_SAVE_FAILED", status: 400 });
       }
-      position = await this._settlePosition();
       if (this.conflict || this._closed) return false;
+      if (!this._decisionRetry && action === "SELECTED" && this.selectedCount === 0) {
+        throw Object.assign(new Error("至少勾选一张已保存的结果，再确认本组。"), { status: 400 });
+      }
       if (!this._decisionRetry) {
+        if (!this.storageEpoch && this._positionInFlight) {
+          await this._positionInFlight;
+          if (this.conflict || this._closed) return false;
+        }
+        transition = this._takePosition();
         const versions = this.group.versions;
-        const body = { source_id: this.source.id, decision: action, reason, expected_session_version: this.session.version };
+        const body = {
+          source_id: this.source.id, decision: action, reason,
+          expected_session_version: transition.expected.expected_version,
+          supersedes_position_op_id: transition.expected.supersedes_position_op_id,
+          storage_epoch: this.storageEpoch, lightweight: true,
+        };
         for (const name of ["result_revision", "selection_version", "plan_version", "review_version"]) {
           if (versions[name] !== undefined) body["expected_" + name] = versions[name];
         }
-        this._decisionRetry = { body, key: idempotencyKey(), sessionId: this.session.id };
+        this._decisionRetry = { body, key: idempotencyKey(), sessionId: this.session.id, epoch: this.storageEpoch };
+        this.journal.set("decision", this._decisionRetry.key, this._decisionRetry);
+      } else {
+        transition = this._takePosition();
       }
+      this.save.decision = "saving";
+      this.emit("save");
       const { body, key, sessionId } = this._decisionRetry;
       let payload = await this.api.reviewDecision(sessionId, body, key);
       if (payload.idempotent) payload = await this.api.reviewSession(this.jobId);
       else this._rememberDecision(payload.decided_source);
+      this.journal.remove("decision", key);
       this._decisionRetry = null;
+      this._finishTransition(transition);
       this._apply(payload);
       this.save.decision = "saved";
       this.save.position = "saved";
@@ -519,8 +668,9 @@ export class ReviewSessionClient {
       await this._follow(this.resume, { advanced: true });
       return true;
     } catch (error) {
-      this._restorePosition(position);
+      this._restorePosition(transition?.position);
       if (isConflict(error) || (error?.status >= 400 && error.status < 500 && ![408, 429].includes(error.status))) {
+        if (this._decisionRetry) this.journal.remove("decision", this._decisionRetry.key);
         this._decisionRetry = null;
       }
       this._writeError(error, "decision");
@@ -528,7 +678,8 @@ export class ReviewSessionClient {
     } finally {
       this._decisionBusy = false;
       this.emit();
-      if (this._groupRefreshPending && !this._decisionRetry) this.refreshGroupState();
+      if (this._groupRefreshPending && !this._decisionRetry) void this.refreshGroupState();
+      else if (this.save.decision === "saved") void this.sync();
     }
   }
 
@@ -556,16 +707,17 @@ export class ReviewSessionClient {
     this._decisionBusy = true;
     this.error = null;
     this.emit();
-    const position = await this._settlePosition();
+    const transition = this._takePosition();
     try {
       if (this.conflict) return false;
-      const payload = await this.api.reviewBack(this.session.id, { expected_version: this.session.version });
+      const payload = await this.api.reviewBack(this.session.id, transition.expected);
+      this._finishTransition(transition);
       this._apply(payload);
       this.save.position = "saved";
       this.save.at = Date.now();
       return await this._follow(payload.resume);
     } catch (error) {
-      this._restorePosition(position);
+      this._restorePosition(transition.position);
       this._writeError(error, "back");
       return false;
     } finally {
@@ -586,8 +738,16 @@ export class ReviewSessionClient {
     this._writeError(error, "session");
   }
 
+  async prepareExit() {
+    if (this._transitionInFlight) await this._transitionInFlight;
+    await this.selection?.whenIdle(this.source?.id);
+    if (this._decisionBusy || this._decisionRetry || this.selectionFailures.size || this.conflict) return false;
+    if (!await this.flushPosition({ keepalive: true })) return false;
+    return !this._pendingPosition || await this.flushPosition({ keepalive: true });
+  }
+
   async close() {
-    const inFlight = this.flushPosition();
+    const inFlight = this.flushPosition({ keepalive: true });
     this._closed = true;
     this._cancelPositionTimer();
     this._groupRead?.abort();

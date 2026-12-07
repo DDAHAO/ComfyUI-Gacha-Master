@@ -1,6 +1,8 @@
 """HTTP layer for the resumable review workspace."""
 
 import asyncio
+import threading
+import urllib.parse
 import os
 import sys
 import time
@@ -220,6 +222,124 @@ class ReviewApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             payload["data"]["resume"]["source"]["review"]["decision"], "SELECTED"
         )
+
+    async def test_position_and_decision_can_commit_in_either_order(self):
+        job_id = self.job["id"]
+        for position_first in (True, False):
+            with self.subTest(position_first=position_first):
+                session_url = f"/jobs/{job_id}/review-session"
+                _, latest = await self.get(session_url)
+                old = latest["data"]["session"]
+                _, opened = await self.post(session_url, {
+                    "scope": "all", "restart": bool(old), "expected_version": old and old["version"],
+                })
+                state = opened["data"]
+                current = state["resume"]["source"]["id"]
+                _, group = await self.get(f"/sources/{current}/review-state?view=all")
+                group = group["data"]
+                session = state["session"]
+                root = f"/review-sessions/{session['id']}"
+                op = "test-position-" + str(position_first)
+                pos = {
+                    "expected_version": session["version"], "current_source_id": current,
+                    "current_output_id": group["page"]["items"][1]["id"], "result_view": "all",
+                    "position_op_id": op, "lightweight": True, "storage_epoch": state["storage_epoch"],
+                }
+                decision = {
+                    "source_id": current, "decision": "SKIPPED", "lightweight": True,
+                    "expected_session_version": session["version"], "supersedes_position_op_id": op,
+                    "storage_epoch": state["storage_epoch"],
+                    **{f"expected_{name}": value for name, value in group["versions"].items()},
+                }
+                headers = {"Idempotency-Key": "test-decision-" + str(position_first)}
+                if position_first:
+                    response, saved = await self.patch(root + "/position", pos)
+                    self.assertEqual(response.status, 200, saved)
+                    response, replayed = await self.patch(root + "/position", pos)
+                    self.assertTrue(replayed["data"]["idempotent"])
+
+                response, confirmed = await self.post(root + "/decisions", decision, headers=headers)
+                self.assertEqual(response.status, 200, confirmed)
+                final = confirmed["data"]
+                self.assertNotIn("summary", final)
+                self.assertEqual(final["session"]["confirmed"]["source_id"], current)
+                self.assertEqual(final["session"]["break_type"], "AFTER_CONFIRMED")
+                self.assertEqual(final["session"]["round"]["skipped"], 1)
+                if not position_first:
+                    response, late = await self.patch(root + "/position", pos)
+                    self.assertEqual(response.status, 409, late)
+                response, replayed = await self.post(root + "/decisions", decision, headers=headers)
+                self.assertTrue(replayed["data"]["idempotent"])
+                self.assertEqual(replayed["data"]["session"], final["session"])
+
+    async def test_conditional_sync_and_replayed_selection(self):
+        job_id = self.job["id"]
+        session_url = f"/jobs/{job_id}/review-session"
+        _, opened = await self.post(session_url)
+        state = opened["data"]
+        current = state["resume"]["source"]["id"]
+        query = urllib.parse.urlencode({
+            "session_version": state["session"]["version"],
+            "data_version": state["data_version"],
+            "storage_epoch": state["storage_epoch"],
+        })
+        _, unchanged = await self.get(session_url + "?" + query)
+        self.assertTrue(unchanged["data"]["unchanged"])
+        _, group = await self.get(f"/sources/{current}/review-state?view=all")
+        output = group["data"]["page"]["items"][0]
+        body = {
+            "selected": True, "expected_version": output["selection_version"] or 0,
+            "review_group": True, "storage_epoch": state["storage_epoch"],
+        }
+        path = f"/gacha_master/v1/outputs/{output['id']}/selection"
+        headers = {"Idempotency-Key": "same-selection-receipt"}
+        async with self.client.put(path, json=body, headers=headers) as response:
+            self.assertEqual(response.status, 200)
+            saved = (await response.json())["data"]
+        async with self.client.put(path, json=body, headers=headers) as response:
+            self.assertEqual(response.status, 200)
+            replayed = (await response.json())["data"]
+        self.assertTrue(replayed["idempotent"])
+        self.assertEqual(replayed["version"], saved["version"])
+        _, updated = await self.get(session_url + "?" + query)
+        self.assertGreater(updated["data"]["data_version"], state["data_version"])
+        self.assertEqual(updated["data"]["summary"]["selected_outputs"], 1)
+        async with self.client.put(path, json={**body, "selected": False}, headers=headers) as response:
+            self.assertEqual(response.status, 409)
+            self.assertEqual((await response.json())["error"]["code"], "IDEMPOTENCY_CONFLICT")
+
+    async def test_cached_preview_and_review_read_while_writer_is_held(self):
+        _, opened = await self.post(f"/jobs/{self.job['id']}/review-session")
+        current = opened["data"]["resume"]["source"]["id"]
+        image_url = "/gacha_master/v1/sources/" + current + "/preview?edge=640"
+        async with self.client.get(image_url) as response:
+            self.assertEqual(response.status, 200)
+            tag = response.headers["ETag"]
+            await response.read()
+
+        ready = threading.Event()
+        release = threading.Event()
+
+        def writer():
+            with self.h.runtime.db.tx() as conn:
+                conn.execute("UPDATE sources SET last_verified_at='uncommitted' WHERE id=?", (current,))
+                ready.set()
+                release.wait(4)
+
+        thread = threading.Thread(target=writer)
+        thread.start()
+        try:
+            self.assertTrue(await asyncio.to_thread(ready.wait, 2))
+            async def read_while_locked():
+                async with self.client.get(image_url, headers={"If-None-Match": tag}) as response:
+                    self.assertEqual(response.status, 304)
+                response, _ = await self.get(f"/jobs/{self.job['id']}/review-session")
+                self.assertEqual(response.status, 200)
+            await asyncio.wait_for(read_while_locked(), timeout=1)
+            self.assertTrue(thread.is_alive())
+        finally:
+            release.set()
+            await asyncio.to_thread(thread.join)
 
     async def test_missing_version_envelope_is_rejected(self):
         _, payload = await self.post(f"/jobs/{self.job['id']}/review-session")

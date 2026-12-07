@@ -469,7 +469,7 @@ class ReviewSessionTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(advanced["session"]["current"]["source_order"], 3)
         restored = self.svc.restore_backup(backup["id"])
-        self.assertEqual(restored["schema_version"], 5)
+        self.assertEqual(restored["schema_version"], 6)
         after = self.svc.review.get_session(self.job["id"])
         self.assertEqual(after["session"]["version"], saved["session"]["version"])
         self.assertEqual(after["session"]["current"]["source_order"], 2)

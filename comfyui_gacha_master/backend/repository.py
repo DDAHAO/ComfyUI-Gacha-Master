@@ -62,6 +62,12 @@ class Repository:
     def __init__(self, db: Database) -> None:
         self.db = db
 
+    def _query_one(self, conn, sql, params=()):
+        return conn.execute(sql, params).fetchone() if conn is not None else self.db.query_one(sql, params)
+
+    def _query_all(self, conn, sql, params=()):
+        return list(conn.execute(sql, params)) if conn is not None else self.db.query_all(sql, params)
+
     # ---------------------------------------------------------------- jobs
     def create_job(self, record: Mapping[str, Any]) -> dict[str, Any]:
         now = utc_now()
@@ -113,8 +119,8 @@ class Repository:
         assert job is not None
         return job
 
-    def get_job(self, job_id: str) -> Optional[dict[str, Any]]:
-        row = self.db.query_one("SELECT * FROM jobs WHERE id = ?", (job_id,))
+    def get_job(self, job_id: str, *, conn: Optional[sqlite3.Connection] = None) -> Optional[dict[str, Any]]:
+        row = self._query_one(conn, "SELECT * FROM jobs WHERE id = ?", (job_id,))
         return self._decode_job(_dict(row))
 
     def all_jobs(self) -> list[dict[str, Any]]:
@@ -155,6 +161,10 @@ class Repository:
         attempts = f"SELECT id FROM attempts WHERE draw_id IN ({draws})"
         outputs = f"SELECT id FROM outputs WHERE attempt_id IN ({attempts})"
         exports = "SELECT id FROM exports WHERE job_id=?"
+        conn.execute(
+            f"DELETE FROM idempotency_requests WHERE scope IN (SELECT 'selection:' || id FROM ({outputs}))",
+            (job_id,),
+        )
         conn.execute(
             "UPDATE execution_slot SET attempt_id=NULL, owner=NULL, acquired_at=NULL, version=version+1 "
             f"WHERE attempt_id IN ({attempts})",
@@ -385,8 +395,8 @@ class Repository:
             payload={"source_order": record["source_order"]},
         )
 
-    def get_source(self, source_id: str) -> Optional[dict[str, Any]]:
-        return _dict(self.db.query_one("SELECT * FROM sources WHERE id = ?", (source_id,)))
+    def get_source(self, source_id: str, *, conn: Optional[sqlite3.Connection] = None) -> Optional[dict[str, Any]]:
+        return _dict(self._query_one(conn, "SELECT * FROM sources WHERE id = ?", (source_id,)))
 
     def get_source_for_update(self, conn: sqlite3.Connection, source_id: str) -> Optional[dict[str, Any]]:
         return _dict(conn.execute("SELECT * FROM sources WHERE id = ?", (source_id,)).fetchone())
@@ -1043,11 +1053,19 @@ class Repository:
                     ),
                 )
 
-    def update_output_health(self, output_id: str, health: str, note: Optional[str] = None) -> None:
+    def update_output_health(
+        self, output_id: str, health: str, note: Optional[str] = None, *, observed: Optional[tuple[str, str]] = None
+    ) -> None:
         if health not in OutputHealth.ALL:
             raise GachaError("BAD_REQUEST", "输出健康状态无效。")
         with self.db.tx() as conn:
             row = conn.execute("SELECT * FROM outputs WHERE id = ?", (output_id,)).fetchone()
+            if observed is not None:
+                if row is None or observed != (row["rel_path"], row["health"]):
+                    return
+                retention = self.get_retention(output_id, conn=conn)
+                if retention and retention["state"] != "RETAINED":
+                    return
             if row is None:
                 raise not_found("输出图片不存在。", output_id=output_id)
             conn.execute(
@@ -1105,6 +1123,13 @@ class Repository:
     def get_output(self, output_id: str) -> Optional[dict[str, Any]]:
         return _dict(self.db.query_one("SELECT * FROM outputs WHERE id = ?", (output_id,)))
 
+    def image_output(self, output_id: str, *, conn: sqlite3.Connection) -> Optional[dict[str, Any]]:
+        return _dict(conn.execute(
+            f"SELECT o.*, {RETENTION_STATE_SQL} AS retention_state FROM outputs o "
+            "LEFT JOIN output_retention ret ON ret.output_id=o.id WHERE o.id=?",
+            (output_id,),
+        ).fetchone())
+
     def list_outputs_for_source(
         self,
         source_id: str,
@@ -1116,6 +1141,7 @@ class Repository:
         direction: str = "forward",
         offset: Optional[int] = None,
         review_view: str = "all",
+        conn: Optional[sqlite3.Connection] = None,
     ) -> list[dict[str, Any]]:
         """Stable ``(draw_no, out_no)`` page.
 
@@ -1147,7 +1173,8 @@ class Repository:
             WHERE d.source_id = ?{health_filter} AND {REVIEW_OUTPUT_VIEWS[review_view]}
         """
         if offset is not None:
-            rows = self.db.query_all(
+            rows = self._query_all(
+                conn,
                 base + " ORDER BY d.draw_no ASC, o.out_no ASC LIMIT ? OFFSET ?",
                 (source_id, limit, max(0, int(offset))),
             )
@@ -1158,7 +1185,8 @@ class Repository:
         else:
             comparison = "(d.draw_no > ? OR (d.draw_no = ? AND o.out_no > ?))"
             order = "d.draw_no ASC, o.out_no ASC"
-        rows = self.db.query_all(
+        rows = self._query_all(
+            conn,
             base + f" AND {comparison} ORDER BY {order} LIMIT ?",
             (source_id, int(cursor_draw_no), int(cursor_draw_no), int(cursor_out_no), limit),
         )
@@ -1168,14 +1196,16 @@ class Repository:
         return items
 
     def count_outputs_for_source(
-        self, source_id: str, *, include_unhealthy: bool = False, review_view: str = "all"
+        self, source_id: str, *, include_unhealthy: bool = False, review_view: str = "all",
+        conn: Optional[sqlite3.Connection] = None,
     ) -> int:
         health_filter = "" if include_unhealthy else f"""
               AND d.status = 'SUCCEEDED'
               AND d.accepted_attempt_id = o.attempt_id
               AND o.health = 'VERIFIED'
               AND {RETENTION_AVAILABLE}"""
-        row = self.db.query_one(
+        row = self._query_one(
+            conn,
             f"""
             SELECT COUNT(*) FROM outputs o
             JOIN attempts a ON a.id = o.attempt_id
@@ -1194,13 +1224,15 @@ class Repository:
         out_no: int,
         include_unhealthy: bool = False,
         review_view: str = "all",
+        conn: Optional[sqlite3.Connection] = None,
     ) -> int:
         health_filter = "" if include_unhealthy else f"""
               AND d.status = 'SUCCEEDED'
               AND d.accepted_attempt_id = o.attempt_id
               AND o.health = 'VERIFIED'
               AND {RETENTION_AVAILABLE}"""
-        row = self.db.query_one(
+        row = self._query_one(
+            conn,
             f"""
             SELECT COUNT(*) FROM outputs o
             JOIN attempts a ON a.id = o.attempt_id
@@ -1269,14 +1301,16 @@ class Repository:
         return items, missing
 
     def output_cursor_bounds(
-        self, source_id: str, *, include_unhealthy: bool = False, review_view: str = "all"
+        self, source_id: str, *, include_unhealthy: bool = False, review_view: str = "all",
+        conn: Optional[sqlite3.Connection] = None,
     ) -> tuple[Optional[tuple[int, int]], Optional[tuple[int, int]]]:
         health_filter = "" if include_unhealthy else f"""
               AND d.status = 'SUCCEEDED'
               AND d.accepted_attempt_id = o.attempt_id
               AND o.health = 'VERIFIED'
               AND {RETENTION_AVAILABLE}"""
-        first = self.db.query_one(
+        first = self._query_one(
+            conn,
             f"""
             SELECT d.draw_no, o.out_no
             FROM outputs o
@@ -1287,7 +1321,8 @@ class Repository:
             """,
             (source_id,),
         )
-        last = self.db.query_one(
+        last = self._query_one(
+            conn,
             f"""
             SELECT d.draw_no, o.out_no
             FROM outputs o
@@ -1460,8 +1495,8 @@ class Repository:
             )
         return [dict(row) for row in rows]
 
-    def last_event_seq(self) -> int:
-        row = self.db.query_one("SELECT COALESCE(MAX(seq), 0) FROM events")
+    def last_event_seq(self, *, conn: Optional[sqlite3.Connection] = None) -> int:
+        row = self._query_one(conn, "SELECT COALESCE(MAX(seq), 0) FROM events")
         return int(row[0]) if row else 0
 
     # -------------------------------------------------------------- summary
@@ -1627,22 +1662,27 @@ class Repository:
     def _review_group_query(self, where: str) -> str:
         # The same projection drives navigation, counts, cleanup and export.
         available = self._REVIEW_AVAILABLE
+        # Every count is anchored to this source's accepted attempts. Keeping
+        # health in the count expression prevents a global VERIFIED index
+        # probe per group when SQLite has sparse or missing statistics.
+        accepted_outputs = """
+            FROM draws d
+            CROSS JOIN attempts a ON a.id=d.accepted_attempt_id
+            CROSS JOIN outputs o ON o.attempt_id=a.id
+        """
         return f"""
             WITH group_counts AS (
                 SELECT s.*,
                        COALESCE(m.version,0) AS review_version, COALESCE(m.deferred,0) AS deferred,
                        r.decision AS last_decision, r.confirmed_at AS review_confirmed_at,
                        r.selection_version AS reviewed_selection_version, r.reason AS review_reason,
-                       (SELECT COUNT(*) FROM draws d JOIN attempts a ON a.id=d.accepted_attempt_id
-                        JOIN outputs o ON o.attempt_id=a.id
-                        WHERE d.source_id=s.id AND {available}) AS available_count,
-                       (SELECT COUNT(*) FROM draws d JOIN attempts a ON a.id=d.accepted_attempt_id
-                        JOIN outputs o ON o.attempt_id=a.id
-                        JOIN selections sel ON sel.output_id=o.id AND sel.selected=1
-                        WHERE d.source_id=s.id AND {available}) AS selected_count,
-                       (SELECT COUNT(*) FROM draws d JOIN attempts a ON a.id=d.accepted_attempt_id
-                        JOIN outputs o ON o.attempt_id=a.id
-                        WHERE d.source_id=s.id AND {available} AND {NEW_RESULT_SQL}) AS new_count,
+                       (SELECT COUNT(CASE WHEN {available} THEN 1 END)
+                        {accepted_outputs} WHERE d.source_id=s.id) AS available_count,
+                       (SELECT COUNT(CASE WHEN {available} AND sel.selected=1 THEN 1 END)
+                        {accepted_outputs} LEFT JOIN selections sel ON sel.output_id=o.id
+                        WHERE d.source_id=s.id) AS selected_count,
+                       (SELECT COUNT(CASE WHEN {available} AND {NEW_RESULT_SQL} THEN 1 END)
+                        {accepted_outputs} WHERE d.source_id=s.id) AS new_count,
                        (SELECT COUNT(*) FROM draws d WHERE d.source_id=s.id AND d.status='PENDING') AS pending_draws,
                        (SELECT COUNT(*) FROM draws d WHERE d.source_id=s.id AND d.status='SUCCEEDED') AS succeeded_draws,
                        (SELECT COUNT(*) FROM draws d WHERE d.source_id=s.id) AS planned_draws,
@@ -1719,6 +1759,15 @@ class Repository:
             base + f"SELECT * FROM review_groups WHERE {REVIEW_SCOPES[scope]}", (source_id, job_id)
         ).fetchone())
 
+    @staticmethod
+    def review_change(job_id: str, conn: sqlite3.Connection) -> tuple[str, int]:
+        row = conn.execute(
+            "SELECT (SELECT value FROM runtime_meta WHERE key='review_storage_epoch'), "
+            "COALESCE((SELECT revision FROM job_review_revisions WHERE job_id=?),0)",
+            (job_id,),
+        ).fetchone()
+        return str(row[0]), int(row[1])
+
     def review_summary(
         self, job_id: str, *, plan_version: Optional[int] = None, conn: Optional[sqlite3.Connection] = None,
     ) -> dict[str, int]:
@@ -1731,8 +1780,44 @@ class Repository:
             f"SUM(CASE WHEN {REVIEW_SCOPES[scope]} THEN 1 ELSE 0 END) AS {column}"
             for scope, column in scope_columns.items()
         )
-        base = self._review_group_query("s.job_id=? AND s.status!='REMOVED_BY_USER'")
-        sql = base + f"""
+        materialized = "MATERIALIZED " if sqlite3.sqlite_version_info >= (3, 35, 0) else ""
+        sql = f"""
+            WITH job_sources AS {materialized}(
+                SELECT id, result_revision, selection_version FROM sources
+                 WHERE job_id=? AND status!='REMOVED_BY_USER'
+            ), draw_counts AS (
+                SELECT d.source_id, COUNT(*) AS pending_draws
+                  FROM job_sources s JOIN draws d ON d.source_id=s.id
+                 WHERE d.status='PENDING'
+                 GROUP BY d.source_id
+            ), output_counts AS (
+                SELECT d.source_id, COUNT(*) AS available_count,
+                       SUM(COALESCE(sel.selected,0)) AS selected_count,
+                       SUM(n.is_new) AS new_count
+                  FROM job_sources s
+                  JOIN draws d ON d.source_id=s.id
+                  JOIN attempts a ON a.id=d.accepted_attempt_id
+                  JOIN outputs o ON o.attempt_id=a.id
+                  JOIN review_draw_status n ON n.id=d.id
+                  LEFT JOIN selections sel ON sel.output_id=o.id
+                 WHERE {self._REVIEW_AVAILABLE}
+                 GROUP BY d.source_id
+            ), review_groups AS (
+                SELECT COALESCE(m.deferred,0) AS deferred,
+                       COALESCE(o.available_count,0) AS available_count,
+                       COALESCE(o.selected_count,0) AS selected_count,
+                       COALESCE(o.new_count,0) AS new_count,
+                       COALESCE(d.pending_draws,0) AS pending_draws,
+                       CASE WHEN r.decision='SKIPPED' THEN 'SKIPPED'
+                            WHEN r.decision='SELECTED' AND r.selection_version=s.selection_version
+                                 AND o.selected_count>0 THEN 'SELECTED'
+                       END AS review_decision
+                  FROM job_sources s
+                  LEFT JOIN draw_counts d ON d.source_id=s.id
+                  LEFT JOIN output_counts o ON o.source_id=s.id
+                  LEFT JOIN source_review_state m ON m.source_id=s.id
+                  LEFT JOIN source_reviews r ON r.id=m.review_id
+            )
             SELECT {aggregates},
                    (SELECT COUNT(*) FROM sources WHERE job_id=?) AS total_sources,
                    SUM(available_count>0 AND NOT deferred) AS reviewable_sources,

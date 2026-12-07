@@ -1,17 +1,18 @@
-// Shared selection persistence. Detail thumbnails and the compare modal both
-// use this controller so there is exactly one optimistic update per OUT and no
-// response can be applied to a different image.
-//
-// One OUT may be in flight at a time; different OUTs may proceed independently.
+import { idempotencyKey } from "./api.js";
+import { ReviewJournal } from "./review_journal.js";
 
+// Keep one immutable request in flight per OUT and the latest user intent.
 export class SelectionController {
-  constructor({ api, onChange, onConflict, notify } = {}) {
+  constructor({ api, jobId, onChange, onConflict, notify } = {}) {
     this.api = api;
     this.onChange = onChange;
     this.onConflict = onConflict;
     this.notify = notify;
     this.pending = new Map();
+    this.failed = new Map();
+    this.attemptedRecovery = new Set();
     this.listeners = new Set();
+    this.journal = new ReviewJournal(jobId);
     this.destroyed = false;
   }
 
@@ -27,81 +28,167 @@ export class SelectionController {
     }
   }
 
-  isPending(outputId) {
-    return this.pending.has(outputId);
+  isPending(outputId) { return this.pending.has(outputId); }
+  get pendingCount() { return this.pending.size; }
+  pendingIds() { return [...this.pending.keys()]; }
+
+  requestsFor(sourceId) {
+    return [...this.pending.values()].filter((entry) => !sourceId || entry.sourceId === sourceId);
   }
 
-  get pendingCount() {
-    return this.pending.size;
+  whenIdle(sourceId) {
+    return Promise.allSettled(this.requestsFor(sourceId).map((entry) => entry.promise).filter(Boolean));
   }
 
-  pendingIds() {
-    return [...this.pending.keys()];
+  pendingTarget(outputId) { return this.pending.get(outputId)?.target ?? null; }
+
+  optimisticDelta(sourceId) {
+    return this.requestsFor(sourceId)
+      .reduce((count, entry) => count + Number(entry.target) - Number(entry.confirmed), 0);
   }
 
-  /** Wait for every selection write already in flight (settled, not thrown). */
-  whenIdle() {
-    const promises = [...this.pending.values()]
-      .map((entry) => entry.promise)
-      .filter(Boolean);
-    return Promise.allSettled(promises);
-  }
-
-  pendingTarget(outputId) {
-    return this.pending.get(outputId)?.target ?? null;
-  }
-
-  async toggle(output, options) {
+  toggle(output, options) {
     if (!output) return null;
-    return this.set(output, !output.selected, options);
+    return this.set(output, !(this.pendingTarget(output.id) ?? output.selected), options);
   }
 
-  async set(output, target, options) {
+  _apply(entry, selected, version = entry.version) {
+    for (const output of entry.items) {
+      if (version != null && Number(output.selection_version || 0) > version) continue;
+      output.selected = selected;
+      if (version !== undefined && version !== null) output.selection_version = version;
+    }
+  }
+
+  _remember(entry) {
+    this.journal.set("selection", entry.journalId, {
+      epoch: entry.epoch, outputId: entry.output.id, target: entry.target,
+      request: entry.request, sourceId: entry.sourceId, options: entry.options, version: entry.version,
+    });
+  }
+
+  set(output, target, options = {}) {
     if (!output || this.destroyed) return null;
     if (output.health && output.health !== "VERIFIED") {
       this.notify?.("异常输出不能入选；请保留其证据身份。", "warn");
       return null;
     }
-    if (this.pending.has(output.id)) return this.pending.get(output.id).promise;
-    const previous = Boolean(output.selected);
     const next = Boolean(target);
-    if (previous === next) return null;
+    const existing = this.pending.get(output.id);
+    if (existing) {
+      existing.items.add(output);
+      existing.target = next;
+      this._apply(existing, next);
+      this._remember(existing);
+      this.emit({ output, outputId: output.id, state: "saving", target: next });
+      return existing.promise;
+    }
+    const prior = this.failed.get(output.id);
+    if (prior?.request) {
+      prior.items.add(output);
+      prior.target = next;
+      return this._start(prior);
+    }
+    if (Boolean(output.selected) === next) return null;
+    return this._start({
+      output, items: new Set([output]), confirmed: Boolean(output.selected), target: next,
+      version: Number(output.selection_version || 0), options, sourceId: options.sourceId || output.source_id,
+      epoch: this.storageEpoch, journalId: idempotencyKey(),
+    });
+  }
 
-    const pending = { target: next, previous, outputId: output.id, promise: null };
-    output.selected = next;
-    this.pending.set(output.id, pending);
-    this.emit({ output, outputId: output.id, state: "saving", target: next });
+  _start(entry) {
+    const { output } = entry;
+    this.failed.delete(output.id);
+    this.pending.set(output.id, entry);
+    this._apply(entry, entry.target);
+    this.emit({ output, outputId: output.id, state: "saving", target: entry.target });
+    entry.promise = this._save(entry);
+    return entry.promise;
+  }
 
-    pending.promise = (async () => {
-      try {
-        const result = await this.api.selection(output.id, next, output.selection_version, options);
-        if (this.destroyed) return null;
-        // Apply by the OUT identity captured above, never by list position.
-        output.selected = Boolean(result.selected);
-        if (result.version !== undefined && result.version !== null) output.selection_version = result.version;
-        this.pending.delete(output.id);
-        this.emit({ output, outputId: output.id, state: "saved", result, target: output.selected });
-        return result;
-      } catch (error) {
-        if (this.destroyed) return null;
-        output.selected = previous;
-        this.pending.delete(output.id);
-        const conflict = error?.status === 409 || error?.code === "VERSION_CONFLICT";
-        this.emit({ output, outputId: output.id, state: "failed", error, conflict, target: next });
-        this.notify?.(
-          conflict ? "入选状态已在其他页面变化，已恢复并重新读取权威状态。" : `入选状态保存失败：${error?.message || error}`,
-          conflict ? "warn" : "error",
-          { id: `selection-${output.id}`, detail: conflict ? error?.message : "当前图片附近保留失败提示。" },
-        );
-        if (conflict) this.onConflict?.({ output, error });
-        return null;
+  async _save(entry) {
+    const { output } = entry;
+    try {
+      let result;
+      while (true) {
+        entry.request ||= { selected: entry.target, version: entry.version, key: idempotencyKey() };
+        this._remember(entry);
+        const { selected, version, key } = entry.request;
+        result = await this.api.selection(output.id, selected, version,
+          { ...entry.options, key, storageEpoch: entry.epoch });
+        entry.confirmed = Boolean(result.selected);
+        entry.version = result.version ?? entry.version;
+        entry.request = null;
+        if (this.destroyed) {
+          if (entry.target === entry.confirmed) this.journal.remove("selection", entry.journalId);
+          else this._remember(entry);
+          return null;
+        }
+        this._apply(entry, entry.target);
+        if (entry.target === entry.confirmed) break;
+        this.emit({ output, outputId: output.id, state: "saving", result, target: entry.target });
       }
-    })();
-    return pending.promise;
+      this.pending.delete(output.id);
+      this.journal.remove("selection", entry.journalId);
+      this.emit({ output, outputId: output.id, state: "saved", result, target: entry.confirmed });
+      return result;
+    } catch (error) {
+      if (this.destroyed) return null;
+      this.pending.delete(output.id);
+      this._apply(entry, entry.confirmed);
+      const conflict = error?.status === 409 || error?.code === "VERSION_CONFLICT";
+      const retryable = !conflict && (!error?.status || error.status >= 500 || [408, 429].includes(error.status));
+      if (retryable) {
+        this.failed.set(output.id, entry);
+        this._remember(entry);
+      } else {
+        this.journal.remove("selection", entry.journalId);
+      }
+      this.emit({ output, outputId: output.id, state: "failed", error, conflict, retryable, target: entry.target });
+      this.notify?.(conflict ? "入选状态已在其他页面变化，请读取最新状态。"
+        : "入选状态保存失败：" + (error?.message || error), conflict ? "warn" : "error",
+      { id: "selection-" + output.id });
+      if (conflict) this.onConflict?.({ output, error });
+      return null;
+    }
+  }
+
+  retry(outputId) {
+    const entry = this.failed.get(outputId);
+    if (entry && !this.destroyed) return this._start(entry);
+    return null;
+  }
+
+  resume(items) {
+    if (this.destroyed) return;
+    const byId = new Map(items.map((item) => [item.id, item]));
+    for (const [id, entry] of this.pending) {
+      const item = byId.get(id);
+      if (item && !entry.items.has(item)) {
+        entry.items.add(item);
+        this._apply(entry, entry.target);
+      }
+    }
+    if (!this.storageEpoch) return;
+    for (const record of this.journal.entries("selection", this.storageEpoch)) {
+      const output = byId.get(record.outputId);
+      if (!output || output.health !== "VERIFIED" || this.pending.has(output.id)
+          || this.attemptedRecovery.has(record.journalId)) continue;
+      this.attemptedRecovery.add(record.journalId);
+      if (!record.request && (output.selected === record.target || Number(output.selection_version || 0) !== record.version)) {
+        this.journal.remove("selection", record.journalId);
+        continue;
+      }
+      this._start({ ...record, output, items: new Set([output]), confirmed: Boolean(output.selected),
+        version: Number(output.selection_version || 0) });
+    }
   }
 
   destroy() {
     this.destroyed = true;
     this.pending.clear();
+    this.failed.clear();
+    this.listeners.clear();
   }
 }

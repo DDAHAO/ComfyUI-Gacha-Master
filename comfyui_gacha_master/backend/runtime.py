@@ -121,64 +121,77 @@ class Runtime:
                 self._started_event.set()
         return self
 
-    async def _start(self) -> None:
-        try:
-            with _PROCESS_LOCK_GUARD:
-                if self.data_root in _PROCESS_LOCKS:
-                    raise GachaError(
-                        "INSTANCE_LOCKED",
-                        "同一数据目录已有插件实例在运行。",
-                        details={"data_root": self.data_root},
-                    )
-                _PROCESS_LOCKS.add(self.data_root)
-                self._process_lock_key = self.data_root
-            ensure_dir(self.data_root)
-            settings = load_settings(os.path.join(self.data_root, "config.json"))
-            results_root = (
-                self.results_root_override
-                or settings.results_root
-                or default_results_root(self.data_root)
-            )
-            paths = AppPaths.build(self.data_root, results_root)
-            paths.create()
-            validate_results_location(paths)
-            settings.results_root = paths.results_root
-            if self.comfy_input_root:
-                settings.comfy_input_root = self.comfy_input_root
-            # Default a safe export root next to ComfyUI output.
-            if not settings.allowed_export_roots and self.comfy_output_root:
-                export_root = os.path.join(self.comfy_output_root, "gacha_master", "Exports")
-                ensure_dir(export_root)
-                settings.allowed_export_roots = [export_root]
-            if settings.comfy_input_root and settings.comfy_input_root not in settings.allowed_input_roots:
-                settings.allowed_input_roots.append(settings.comfy_input_root)
-            settings.validate()
-            save_settings(paths.config_path, settings)
-            lock = FileLock(paths.lock_path)
-            if not lock.acquire():
+    def _open_storage(self):
+        with _PROCESS_LOCK_GUARD:
+            if self.data_root in _PROCESS_LOCKS:
                 raise GachaError(
                     "INSTANCE_LOCKED",
-                    "另一个进程正在使用同一数据目录。",
-                    details={"data_root": paths.data_root},
+                    "同一数据目录已有插件实例在运行。",
+                    details={"data_root": self.data_root},
                 )
-            self.lock = lock
-            db = Database(paths.db_path, busy_timeout=int(settings.sqlite_busy_timeout))
-            db.open()
-            self.db = db
-            self.paths = paths
-            self.settings = settings
-            repo = Repository(db)
-            repo.set_runtime_meta("boot_id", self.boot_id)
-            repo.set_runtime_meta("boot_at", utc_now())
-            publish = verify_publish_semantics(paths.data_root)
-            repo.set_runtime_meta("filesystem_no_replace_publish", "true" if publish["ok"] else "false")
-            if not publish["ok"]:
-                raise GachaError(
-                    "SERVICE_NOT_READY",
-                    "本地文件系统未通过无覆盖发布自检，已停止插件。",
-                    details=publish,
-                )
-            self.repo = repo
+            _PROCESS_LOCKS.add(self.data_root)
+            self._process_lock_key = self.data_root
+        ensure_dir(self.data_root)
+        settings = load_settings(os.path.join(self.data_root, "config.json"))
+        results_root = (
+            self.results_root_override
+            or settings.results_root
+            or default_results_root(self.data_root)
+        )
+        paths = AppPaths.build(self.data_root, results_root)
+        paths.create()
+        validate_results_location(paths)
+        settings.results_root = paths.results_root
+        if self.comfy_input_root:
+            settings.comfy_input_root = self.comfy_input_root
+        # Default a safe export root next to ComfyUI output.
+        if not settings.allowed_export_roots and self.comfy_output_root:
+            export_root = os.path.join(self.comfy_output_root, "gacha_master", "Exports")
+            ensure_dir(export_root)
+            settings.allowed_export_roots = [export_root]
+        if settings.comfy_input_root and settings.comfy_input_root not in settings.allowed_input_roots:
+            settings.allowed_input_roots.append(settings.comfy_input_root)
+        settings.validate()
+        save_settings(paths.config_path, settings)
+        lock = FileLock(paths.lock_path)
+        if not lock.acquire():
+            raise GachaError(
+                "INSTANCE_LOCKED",
+                "另一个进程正在使用同一数据目录。",
+                details={"data_root": paths.data_root},
+            )
+        self.lock = lock
+        db = Database(paths.db_path, busy_timeout=int(settings.sqlite_busy_timeout))
+        db.open()
+        self.db = db
+        db.optimize()
+        self.paths = paths
+        self.settings = settings
+        repo = Repository(db)
+        repo.set_runtime_meta("boot_id", self.boot_id)
+        repo.set_runtime_meta("boot_at", utc_now())
+        publish = verify_publish_semantics(paths.data_root)
+        repo.set_runtime_meta("filesystem_no_replace_publish", "true" if publish["ok"] else "false")
+        if not publish["ok"]:
+            raise GachaError(
+                "SERVICE_NOT_READY",
+                "本地文件系统未通过无覆盖发布自检，已停止插件。",
+                details=publish,
+            )
+        self.repo = repo
+        return paths, settings, db, repo
+
+    async def _start(self) -> None:
+        try:
+            storage_setup = asyncio.create_task(asyncio.to_thread(self._open_storage))
+            try:
+                paths, settings, db, repo = await asyncio.shield(storage_setup)
+            except asyncio.CancelledError:
+                try:
+                    await storage_setup
+                finally:
+                    await asyncio.to_thread(self.close)
+                raise
             inputs = InputManager(paths=paths, settings=settings)
             backups = BackupManager(db=db, paths=paths, settings=settings, repository=repo)
             exports = ExportManager(db=db, repo=repo, settings=settings, paths=paths, backup_manager=backups)
@@ -206,17 +219,17 @@ class Runtime:
                     LOGGER.warning("adapter detect failed: %s", exc)
             try:
                 caps = await api_engine.capabilities()
-                repo.set_runtime_meta("targeted_cancel", str(caps.get("targeted_cancel") or "unverified"))
-                repo.set_runtime_meta("comfy_version", str(caps.get("comfy_version") or "unknown"))
-                repo.set_runtime_meta("frontend_version", str(caps.get("frontend_version") or "unknown"))
+                await asyncio.to_thread(repo.set_runtime_meta, "targeted_cancel", str(caps.get("targeted_cancel") or "unverified"))
+                await asyncio.to_thread(repo.set_runtime_meta, "comfy_version", str(caps.get("comfy_version") or "unknown"))
+                await asyncio.to_thread(repo.set_runtime_meta, "frontend_version", str(caps.get("frontend_version") or "unknown"))
             except Exception:
-                repo.set_runtime_meta("targeted_cancel", "unverified")
+                await asyncio.to_thread(repo.set_runtime_meta, "targeted_cancel", "unverified")
             # Journal reconciliation must happen before ordinary output
             # verification: a deliberate deletion recovered from an older
             # database must not be reclassified as an accidental MISSING file.
             deletion = JobDeletion(db, repo, paths)
-            deletion.reconcile()
-            cleanup_report = cleanup.reconcile_startup()
+            await asyncio.to_thread(deletion.reconcile)
+            cleanup_report = await asyncio.to_thread(cleanup.reconcile_startup)
             LOGGER.info("cleanup reconcile: %s", cleanup_report)
             report = await self.recovery.startup(api_engine, boot_id=self.boot_id)
             LOGGER.info(
@@ -255,7 +268,7 @@ class Runtime:
             # Creation plans never resume on boot.  This also adopts legacy
             # CREATING jobs from schema v1 using their exact checkpoint and
             # already committed facts.
-            creation_report = creation.reconcile_startup()
+            creation_report = await asyncio.to_thread(creation.reconcile_startup)
             LOGGER.info("creation reconcile: %s", creation_report)
             self.copy_executor = ThreadPoolExecutor(
                 max_workers=max(1, int(settings.export_workers)), thread_name_prefix="gacha-export"
@@ -316,6 +329,12 @@ class Runtime:
                 self.copy_executor = None
         except Exception:
             pass
+        try:
+            if self.api is not None:
+                self.api.close()
+                self.api = None
+        except Exception:
+            LOGGER.exception("image worker shutdown failed")
         try:
             if self.db is not None and creation_stopped:
                 self.db.close()

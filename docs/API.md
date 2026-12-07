@@ -67,7 +67,7 @@
 | `GET/POST /backups` | 列出/创建一致性备份 |
 | `POST /backups/{id}/restore` | 显式恢复；保留原库，清除运行授权 |
 | `GET /storage` | 数据/结果/备份/缩略图占用与磁盘可用 |
-| `POST /cache/clear` | 仅清可重建缩略图缓存 |
+| `POST /cache/clear` | 清理可重建的缩略图与窗口预览缓存 |
 
 ## 异步创建与进度
 
@@ -141,6 +141,8 @@
 - `DEFER` 和 `RESTORE` 切换可恢复的暂不处理标记。`NEXT` 仅前进，适用于浏览暂无可用结果等组。
 - `expected_plan_version` 保留在请求中供旧客户端兼容。组决定的并发校验依据当前会话、本组结果、勾选和筛选版本。增加计划本身对其他组的决定没有影响。正式导出冻结和清理计划各自继续校验其任务计划版本。
 - `Idempotency-Key` 和相同请求可安全重试。版本冲突返回 409，读取最新状态后再决定。响应含 `session`、`review`、`next`、`summary` 和可选 `lookahead`。
+- 取得会话时可同时传 `session_version`、`data_version`、`storage_epoch`。相符时返回 `unchanged=true`。位置保存可带 `position_op_id` 安全重试。同页切组时可用 `supersedes_position_op_id` 取代已经发出的组内位置保存。
+- 组决定传 `lightweight=true` 可在提交后取得精简回执。列表与汇总通过读接口刷新。勾选接口支持 `Idempotency-Key`，可按原请求重放提交回执。传入 `storage_epoch` 时，备份恢复前的写请求将收到版本冲突。
 - schema v5 迁移保留原选择、筛选决定、会话、动作回执。旧确认的结果归属优先按成功事件顺序恢复，独一的成功时间可作补充。顺序无法可靠归属的结果在确有活动版本差时会保守显示为待看。
 
 ### 导出范围

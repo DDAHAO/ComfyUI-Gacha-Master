@@ -171,16 +171,16 @@ function fakeOutput(overrides = {}) {
   return { id: "o1", selected: false, selection_version: 1, health: "VERIFIED", ...overrides };
 }
 
-test("selection controller applies exactly one optimistic save per OUT", async () => {
-  let calls = 0;
+test("selection serializes rapid retoggles and uses the latest version", async () => {
+  const calls = [];
   let release;
   const api = {
     selection: (id, selected, version) => {
-      calls += 1;
-      assert.equal(id, "o1");
-      assert.equal(selected, true);
-      assert.equal(version, 1);
-      return new Promise((resolve) => { release = () => resolve({ selected: true, version: 2 }); });
+      calls.push({ id, selected, version });
+      if (calls.length === 1) {
+        return new Promise((resolve) => { release = () => resolve({ selected: true, version: 2 }); });
+      }
+      return Promise.resolve({ selected: false, version: 3 });
     },
   };
   const events = [];
@@ -189,15 +189,18 @@ test("selection controller applies exactly one optimistic save per OUT", async (
   const first = controller.set(output, true);
   assert.equal(output.selected, true);
   const second = controller.set(output, false);
-  assert.equal(calls, 1);
+  assert.equal(output.selected, false);
+  assert.equal(calls.length, 1);
   assert.equal(controller.isPending("o1"), true);
   release();
-  await first;
-  await second;
-  assert.equal(output.selected, true);
-  assert.equal(output.selection_version, 2);
+  await Promise.all([first, second]);
+  assert.deepEqual(calls, [
+    { id: "o1", selected: true, version: 1 }, { id: "o1", selected: false, version: 2 },
+  ]);
+  assert.equal(output.selected, false);
+  assert.equal(output.selection_version, 3);
   assert.equal(controller.isPending("o1"), false);
-  assert.deepEqual(events.map((event) => event.state), ["saving", "saved"]);
+  assert.equal(events.at(-1).state, "saved");
 });
 
 test("selection failure restores the confirmed state and emits one failure", async () => {

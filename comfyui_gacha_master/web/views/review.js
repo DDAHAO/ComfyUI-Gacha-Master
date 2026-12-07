@@ -9,6 +9,7 @@ import {
   badge, button, clear, count, errorBox, fmtTime, h, isTopModal, modal,
 } from "../dom.js";
 import { createImageCompare } from "../components/image_compare.js";
+import { DisplayImageLoader, openOriginalImage, windowPreview } from "../components/display_image.js";
 import { thumbnailLoader } from "../components/lazy_image.js";
 import { ReviewSessionClient } from "../review_session.js";
 import { createReviewFilters, REVIEW_FILTERS, reviewLabel } from "../review_filters.js";
@@ -34,7 +35,9 @@ export function openReviewWorkspace(ctx, job, {
   let prefetchTimer = null;
   let warmedGroup = null;
   let detailDialog = null;
-  const warmedImages = new Map();
+  let exitBlocked = false;
+  const imageLoader = new DisplayImageLoader();
+  let readyPreview = "";
   const unsubscribers = [];
 
   const client = new ReviewSessionClient({
@@ -47,7 +50,12 @@ export function openReviewWorkspace(ctx, job, {
     title: `连续筛选 · ${job.display_name || job.display_id}`,
     wide: true,
     initialFocus: () => resultImg,
-    onClose: () => cleanup(),
+    beforeClose: async () => {
+      exitBlocked = !await client.prepareExit();
+      if (exitBlocked) render();
+      return !exitBlocked;
+    },
+    onClose: (reason) => cleanup(reason),
   });
 
   // ------------------------------------------------------------- header
@@ -190,35 +198,31 @@ export function openReviewWorkspace(ctx, job, {
   }
 
   function previewUrl(owner, item) {
-    if (!item) return "";
-    const width = Math.min(1320, window.innerWidth || 1024);
-    const paneWidth = mode === "slider" ? width : width > 760 ? width / 2 : width;
-    const requested = Math.max(paneWidth, Math.min(window.innerHeight * .6, 620)) * Math.min(2, window.devicePixelRatio || 1);
-    const edge = requested <= 640 ? 640 : requested <= 960 ? 960 : 1280;
-    return ctx.api.imageUrl(`/${owner}/${item.id}/preview?edge=${edge}&v=${(item.sha256 || "").slice(0,16)}`);
+    return windowPreview(ctx.api, owner, item, mode);
   }
 
-  function setPreview(img, errorBox, url, label, outputId, force = false) {
+  function setPreview(img, errorBox, url, label, outputId, retry = false) {
     img.alt = label;
-    if (!force && img.dataset.previewUrl === url) return;
-    img.dataset.previewUrl = url;
+    if (!retry && img.dataset.previewUrl === url) return;
     img.hidden = true;
     errorBox.hidden = true;
     if (!url) {
-      img.removeAttribute("src");
+      imageLoader.release(img);
       return;
     }
-    const request = force ? `${url}&retry=${Date.now()}` : url;
-    img.src = request;
-    img.decode().then(() => {
-      if (closed || img.getAttribute("src") !== request) return;
+    imageLoader.show(img, url, outputId ? "result" : "source", { retry }).then(() => {
+      if (closed || img.dataset.previewUrl !== url) return;
       img.hidden = false;
-      if (outputId) liveLine.textContent = `已显示 ${label}`;
-    }).catch(() => {
-      if (closed || img.getAttribute("src") !== request) return;
+      if (outputId) {
+        readyPreview = url;
+        liveLine.textContent = "已显示 " + label;
+        schedulePreviews();
+      }
+    }).catch((error) => {
+      if (error?.name === "AbortError" || closed || img.dataset.previewUrl !== url) return;
       errorBox.hidden = false;
       errorBox.replaceChildren(
-        h("p", null, "预览加载失败。"),
+        h("p", null, error.message || "预览加载失败。"),
         button("重试读取", () => setPreview(img, errorBox, url, label, outputId, true), { kind: "muted" }),
       );
     });
@@ -229,66 +233,39 @@ export function openReviewWorkspace(ctx, job, {
     if (!item || detailDialog) return;
     releasePreviews();
     const label = side === "result" ? outputLabel(item) : item.original_name;
-    const defaultPath = side === "result" ? `/outputs/${item.id}/image` : `/sources/${item.id}/image`;
-    const img = h("img", { class: "gm-review-original", alt: label, draggable: false });
-    const hint = h("p", { class: "gm-help", role: "status" }, "正在读取原尺寸…");
-    detailDialog = modal({ title: `原尺寸检查 · ${label}`, wide: true, onClose: () => {
-      img.removeAttribute("src");
+    detailDialog = openOriginalImage(ctx.api, side, item, label, () => {
       detailDialog = null;
-    } });
-    detailDialog.body.append(hint, h("div", {
-      class: "gm-review-original-scroll", tabindex: "0", role: "region", "aria-label": "按原尺寸滚动查看图片",
-    }, img));
-    detailDialog.footer.append(button("返回预览", () => detailDialog?.close("back"), { kind: "primary" }));
-    img.src = ctx.api.imageUrl(item.image_url || defaultPath);
-    img.decode().then(() => {
-      hint.textContent = `原尺寸 ${img.naturalWidth} × ${img.naturalHeight} · 滚动查看细节`;
-    }).catch(() => { hint.textContent = "原尺寸图片加载失败，请返回预览后重试。"; });
+      schedulePreviews();
+    });
   }
 
   function schedulePreviews() {
-    if (closed || detailDialog || prefetchTimer || client.viewState !== "ready" || !client.pager) return;
+    if (closed || detailDialog || prefetchTimer || !resultUrl || readyPreview !== resultUrl
+        || client.viewState !== "ready" || !client.pager) return;
+    const pager = client.pager;
+    const outputId = client.currentOutputId;
+    const displayed = resultUrl;
     prefetchTimer = setTimeout(async () => {
       prefetchTimer = null;
-      if (closed || detailDialog || client.viewState !== "ready") return;
-      const pager = client.pager;
-      const outputId = client.currentOutputId;
-      if (!pager) return;
-      const upcoming = [];
-      const next = pager.items[client.currentIndex + 1];
-      const prev = pager.items[client.currentIndex - 1];
-      if (next) upcoming.push(previewUrl("outputs", next));
-      if (client.currentIndex >= pager.items.length - 3 && pager.hasNext) {
+      if (closed || detailDialog || client.viewState !== "ready" || displayed !== resultUrl
+          || pager !== client.pager || outputId !== client.currentOutputId) return;
+      let next = pager.items[client.currentIndex + 1];
+      if (!next && pager.hasNext) {
         const page = await pager.prefetchNext?.();
-        if (closed || detailDialog || pager !== client.pager || outputId !== client.currentOutputId) return;
-        if (page?.items[0]) upcoming.push(previewUrl("outputs", page.items[0]));
+        if (closed || detailDialog || displayed !== resultUrl || pager !== client.pager
+            || outputId !== client.currentOutputId) return;
+        next = page?.items[0];
       }
-      if (warmedGroup?.source?.id === client.lookahead?.id && warmedGroup?.output) {
-        upcoming.push(previewUrl("outputs", warmedGroup.output));
-        if (mode === "side") upcoming.push(previewUrl("sources", warmedGroup.source));
-      }
-      if (prev) upcoming.push(previewUrl("outputs", prev));
-      const keep = [...new Set(upcoming)].slice(0, mode === "side" ? 3 : 2);
-      for (const [url, img] of warmedImages) {
-        if (keep.includes(url)) continue;
-        img.removeAttribute("src");
-        warmedImages.delete(url);
-      }
-      for (const url of keep) {
-        if (warmedImages.has(url)) continue;
-        const img = new Image();
-        img.decoding = "async";
-        img.fetchPriority = "low";
-        img.src = url;
-        img.decode().catch(() => {});
-        warmedImages.set(url, img);
-      }
-    }, 12);
+      const lookahead = warmedGroup?.source?.id === client.lookahead?.id ? warmedGroup?.output : null;
+      const target = next || lookahead || pager.items[client.currentIndex - 1];
+      if (target) imageLoader.prefetch(previewUrl("outputs", target));
+    }, 75);
   }
 
   function releasePreviews() {
-    for (const img of warmedImages.values()) img.removeAttribute("src");
-    warmedImages.clear();
+    clearTimeout(prefetchTimer);
+    prefetchTimer = null;
+    imageLoader.cancelPrefetch();
   }
 
   sourceImg.addEventListener("contextmenu", (event) => event.preventDefault());
@@ -374,9 +351,11 @@ export function openReviewWorkspace(ctx, job, {
       saveLine.appendChild(h("span", null, "筛选进度已在其他页面更新；不会自动覆盖。"));
       return;
     }
-    if (save.position === "saving" || save.decision === "saving") {
+    if (save.position === "saving" || ["saving", "waiting_selection"].includes(save.decision)) {
       saveLine.className = "gm-save-state saving";
-      saveLine.appendChild(h("span", null, save.decision === "saving" ? "正在确认本组…" : "进度保存中…"));
+      const label = save.decision === "waiting_selection" ? "正在保存本组勾选，随后确认…"
+        : save.decision === "saving" ? "正在确认本组…" : "进度保存中…";
+      saveLine.appendChild(h("span", null, label));
       return;
     }
     if (save.position === "failed") {
@@ -403,7 +382,12 @@ export function openReviewWorkspace(ctx, job, {
     const output = client.currentOutput;
     const { group } = client;
     sourceUrl = previewUrl("sources", source);
-    resultUrl = previewUrl("outputs", output);
+    const nextResultUrl = previewUrl("outputs", output);
+    if (nextResultUrl !== resultUrl) {
+      readyPreview = "";
+      releasePreviews();
+      resultUrl = nextResultUrl;
+    }
     viewportHint.textContent = "窗口预览 · 方向键切换，空格勾选";
     originalSource.disabled = client.busy || !source;
     originalResult.disabled = client.busy || !output;
@@ -418,14 +402,18 @@ export function openReviewWorkspace(ctx, job, {
       control.setAttribute("aria-pressed", String(active));
       control.disabled = client.busy || active || (view === "new" && !client.newCount);
     }
-    setPreview(sourceImg, sourceError, sourceUrl, source?.original_name || "原图");
-    setPreview(resultImg, resultError, resultUrl, output ? outputLabel(output) : "生成结果", output?.id);
+    renderMode();
+    if (mode === "side") {
+      setPreview(resultImg, resultError, resultUrl, output ? outputLabel(output) : "生成结果", output?.id);
+      setPreview(sourceImg, sourceError, sourceUrl, source?.original_name || "原图");
+    }
     const pending = Boolean(output && selection?.isPending(output.id));
-    selectButton.disabled = !output || pending || client.busy || Boolean(client.conflict)
+    selectButton.disabled = !output || client.busy || Boolean(client.conflict)
       || client.canRetryDecision || source?.review?.deferred || output.health !== "VERIFIED";
-    selectButton.textContent = pending ? "保存中…" : output?.selected ? "取消入选（Space）" : "入选（Space）";
+    selectButton.textContent = (output?.selected ? "取消入选（Space）" : "入选（Space）") + (pending ? " · 保存中" : "");
     selectButton.classList.toggle("selected", Boolean(output?.selected));
-    const signature = [output?.id, output?.selected, output?.is_new, pending, group?.review?.reason].join("|");
+    const signature = [output?.id, output?.selected, output?.is_new, pending,
+      selection?.failed.has(output?.id), group?.review?.reason].join("|");
     if (stageSignature !== signature) {
       stageSignature = signature;
       resultMeta.replaceChildren();
@@ -434,10 +422,11 @@ export function openReviewWorkspace(ctx, job, {
         output.is_new ? badge("新增", "warn") : null,
         badge(output.selected ? "已勾选" : "未勾选", output.selected ? "ok" : "muted"),
         pending ? badge("保存中", "warn") : null,
+        selection?.failed.has(output.id)
+          ? button("重试勾选保存", () => selection.retry(output.id), { kind: "muted" }) : null,
       ));
       if (group?.review?.reason) resultMeta.append(h("p", { class: "gm-help" }, `跳过原因 · ${group.review.reason}`));
     }
-    renderMode();
     schedulePreviews();
   }
 
@@ -513,7 +502,7 @@ export function openReviewWorkspace(ctx, job, {
   function updateThumb(ref, item) {
     const pending = Boolean(selection?.isPending(item.id));
     const current = item.id === client.currentOutputId;
-    const disabled = pending || item.health !== "VERIFIED" || client.busy
+    const disabled = item.health !== "VERIFIED" || client.busy
       || Boolean(client.source?.review?.deferred || client.conflict || client.canRetryDecision);
     const signature = [current, item.selected, pending, item.is_new, item.health, disabled].join("|");
     if (signature === ref.signature) return;
@@ -532,8 +521,7 @@ export function openReviewWorkspace(ctx, job, {
   }
 
   function renderFooter() {
-    const selected = client.selectedCount;
-    const pending = client.pendingSelectionCount || client._groupRefreshPending;
+    const selected = client.intendedSelectedCount;
     const deferred = Boolean(client.source?.review?.deferred);
     const review = client.source?.review;
     backBtn.disabled = !client.canBack;
@@ -542,12 +530,10 @@ export function openReviewWorkspace(ctx, job, {
     retainBtn.disabled = !client.canRetain;
     skipBtn.hidden = deferred || !client.group?.available;
     retainBtn.hidden = skipBtn.hidden;
-    skipBtn.textContent = pending ? "保存中…" : "跳过并下一张";
-    retainBtn.textContent = client.save.decision === "saving"
-      ? "正在确认…"
-      : pending
-        ? "保存中…"
-        : `保留并下一张（勾选 ${selected}）`;
+    skipBtn.textContent = "跳过并下一张";
+    retainBtn.textContent = client.save.decision === "saving" ? "正在确认…"
+      : client.save.decision === "waiting_selection" ? "正在保存本组勾选…"
+        : "保留并下一张（勾选 " + selected + "）";
     skipBtn.title = "暂时跳过本组，保留候选勾选以便以后继续";
     retainBtn.title = selected > 0
       ? "确认本组全部已保存的入选结果，然后进入下一张原图"
@@ -591,6 +577,11 @@ export function openReviewWorkspace(ctx, job, {
 
   function renderErrors() {
     clear(errorArea);
+    if (exitBlocked) {
+      errorArea.append(h("div", { class: "gm-inline-error", role: "alert" },
+        h("p", null, "还有操作等待确认。你可以重试保存，或退出后再核对续筛进度。"),
+        button("暂时退出", () => dialog.close("pending-exit"), { kind: "muted" })));
+    }
     if (client.viewState === "error" && client.source) {
       errorArea.append(h("div", { class: "gm-inline-error", role: "alert" },
         h("p", null, `本组读取失败：${client.error?.message || client.error || "请重试"}`),
@@ -668,7 +659,7 @@ export function openReviewWorkspace(ctx, job, {
           button("重新查看本范围", () => client.requeue(), { kind: "muted", disabled: client.busy || Boolean(client.conflict) }),
           client.conflict ? button("读取最新进度", () => client.reload(), { kind: "warn" }) : null,
           button("返回任务详情", () => dialog.close("done"), { kind: "muted" }),
-          button("进入导出", () => { dialog.close("export"); onExport?.(); }, { kind: "muted" }),
+          button("进入导出", () => dialog.close("export"), { kind: "muted" }),
         ),
       ),
     );
@@ -678,6 +669,11 @@ export function openReviewWorkspace(ctx, job, {
   function setMode(nextMode) {
     if (nextMode === mode) return;
     releasePreviews();
+    readyPreview = "";
+    if (nextMode === "slider") {
+      imageLoader.release(sourceImg);
+      imageLoader.release(resultImg);
+    }
     mode = nextMode;
     sideButton.classList.toggle("active", mode === "side");
     sliderButton.classList.toggle("active", mode === "slider");
@@ -705,6 +701,13 @@ export function openReviewWorkspace(ctx, job, {
       compare = createImageCompare({
         sourceUrl,
         resultUrl,
+        imageLoader,
+        onStatus: (status) => {
+          if (status === "ready") {
+            readyPreview = resultUrl;
+            schedulePreviews();
+          }
+        },
         onUnavailable: (reason, detail) => {
           if (reason === "mismatch") {
             clear(sliderNotice);
@@ -771,8 +774,19 @@ export function openReviewWorkspace(ctx, job, {
     dialog.dialog.removeEventListener("keyup", swallow);
   });
 
+  const saveOnHide = () => {
+    if (document.visibilityState === "hidden") void client.flushPosition({ keepalive: true });
+  };
+  const saveOnPageExit = () => void client.flushPosition({ keepalive: true });
+  document.addEventListener("visibilitychange", saveOnHide);
+  window.addEventListener("pagehide", saveOnPageExit);
+  unsubscribers.push(() => {
+    document.removeEventListener("visibilitychange", saveOnHide);
+    window.removeEventListener("pagehide", saveOnPageExit);
+  });
+
   // ------------------------------------------------------------- cleanup
-  function cleanup() {
+  function cleanup(reason) {
     if (closed) return;
     closed = true;
     clearTimeout(prefetchTimer);
@@ -784,9 +798,11 @@ export function openReviewWorkspace(ctx, job, {
     compare = null;
     releaseThumbs();
     releasePreviews();
-    sourceImg.removeAttribute("src");
-    resultImg.removeAttribute("src");
-    client.close().finally(() => onClose?.());
+    imageLoader.destroy();
+    client.close().finally(async () => {
+      await onClose?.();
+      if (reason === "export") onExport?.();
+    });
   }
 
   render();

@@ -33,8 +33,9 @@ export class ApiClient {
     return API_ROOT + path;
   }
 
-  async request(path, { method = "GET", body, headers = {}, raw = false, signal } = {}) {
+  async request(path, { method = "GET", body, headers = {}, raw = false, signal, keepalive = false } = {}) {
     const init = { method, headers: { ...headers }, signal };
+    if (keepalive) init.keepalive = true;
     if (body !== undefined) {
       if (body instanceof FormData) {
         init.body = body;
@@ -130,8 +131,15 @@ export class ApiClient {
     return this.request(`/sources/${sourceId}/outputs?` + new URLSearchParams(params).toString(), { signal })
       .then((payload) => payload.data);
   }
-  reviewSession(jobId, { signal } = {}) {
-    return this.request(`/jobs/${jobId}/review-session`, { signal }).then((payload) => payload.data);
+  reviewSession(jobId, { signal, sessionVersion, dataVersion, storageEpoch } = {}) {
+    const params = new URLSearchParams();
+    if (sessionVersion !== undefined && dataVersion !== undefined && storageEpoch) {
+      params.set("session_version", sessionVersion);
+      params.set("data_version", dataVersion);
+      params.set("storage_epoch", storageEpoch);
+    }
+    return this.request("/jobs/" + jobId + "/review-session" + (params.size ? "?" + params : ""), { signal })
+      .then((payload) => payload.data);
   }
   openReviewSession(jobId, body = {}, { signal } = {}) {
     return this.post(`/jobs/${jobId}/review-session`, body, { signal });
@@ -153,9 +161,9 @@ export class ApiClient {
     const suffix = params.size ? `?${params}` : "";
     return this.request(`/sources/${sourceId}/review-state${suffix}`, { signal }).then((payload) => payload.data);
   }
-  saveReviewPosition(sessionId, body, { signal } = {}) {
+  saveReviewPosition(sessionId, body, { signal, keepalive } = {}) {
     return this.request(`/review-sessions/${sessionId}/position`, {
-      method: "PATCH", body, signal,
+      method: "PATCH", body, signal, keepalive,
     }).then((payload) => payload.data);
   }
   reviewDecision(sessionId, body, key, { signal } = {}) {
@@ -167,11 +175,14 @@ export class ApiClient {
   outputStates(sourceId, outputIds, { signal } = {}) {
     return this.post(`/sources/${sourceId}/outputs/state`, { output_ids: outputIds }, { signal });
   }
-  selection(outputId, selected, expectedVersion, { reviewGroup = false } = {}) {
+  selection(outputId, selected, expectedVersion, { reviewGroup = false, key, storageEpoch } = {}) {
     const body = { selected };
     if (expectedVersion !== undefined && expectedVersion !== null) body.expected_version = expectedVersion;
     if (reviewGroup) body.review_group = true;
-    return this.put(`/outputs/${outputId}/selection`, body);
+    if (storageEpoch) body.storage_epoch = storageEpoch;
+    return this.request("/outputs/" + outputId + "/selection", {
+      method: "PUT", body, headers: key ? { "Idempotency-Key": key } : {},
+    }).then((payload) => payload.data);
   }
   viewed(outputId, { signal } = {}) { return this.post(`/outputs/${outputId}/viewed`, {}, { signal }); }
   append(sourceId, body, key) { return this.post(`/sources/${sourceId}/append`, body, { key }); }
