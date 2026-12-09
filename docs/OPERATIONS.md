@@ -1,6 +1,6 @@
 # 日常操作与异常处理
 
-本文件只描述用户界面需要完成的操作；诊断细节与证据路径放在报告/日志中。适用于 Windows 11、本地单用户、ComfyUI 0.45.0 的已验收隔离组合；目标生产实例仍需按 [REAL-ACCEPTANCE-RUNBOOK.md](REAL-ACCEPTANCE-RUNBOOK.md) 验收。
+本指南面向本地单用户 ComfyUI，以公开实测环境 Windows 11 和 ComfyUI 0.45.0 为基准。项目当前投用状态及验证记录见 [公开版本说明](PUBLICATION.md)。
 
 ## 1. 创建任务：CREATING 与“开始”的区别
 
@@ -67,7 +67,8 @@
 ## 9. 备份、升级与回退
 
 - 在线备份位于 `data_root/backups`；备份恢复会先保留 `pre-restore-*.sqlite3`。
-- 代码升级：用 `tools/install_plugin.py --mode copy --update`；旧代码备份在 `user/gacha_master/install-backups`，不在 `custom_nodes` 内，避免被当成第二个插件加载。
+- 从开发目录安装时，使用 ComfyUI 的 Python 在本仓库根目录执行 `python tools/install_plugin.py --comfy-root "D:\ComfyUI"`，将路径替换为实际位置。安装器默认使用目录链接。复制安装请加 `--mode copy`。
+- 更新插件前停止 ComfyUI。Git 安装可在插件目录执行 `git pull --ff-only`。更新复制版时，在上述安装命令中加 `--mode copy --update`，旧代码备份在 `user/gacha_master/install-backups`。
 - 回退代码前先停服；只切回旧代码**不等于**数据库可回退：
   - 旧代码不支持新 schema 时会拒绝启动/写入，这是保护，不要绕过；
   - 数据库回退必须使用升级前一致性备份，并保留升级后库/结果作为证据；
